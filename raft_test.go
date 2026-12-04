@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -296,5 +297,61 @@ func TestLeaderFailoverAfterIsolation(t *testing.T) {
 	if oldLeader.role != Follower || oldLeader.currentTerm != 2 {
 		t.Fatalf("reconnected node: role=%v term=%d, want Follower in term 2",
 			oldLeader.role, oldLeader.currentTerm)
+	}
+}
+
+func TestAppendEntriesRejectsMismatchedPrefix(t *testing.T) {
+	n := NewNode(0)
+	n.currentTerm = 2
+	n.role = Candidate
+	n.electionRemaining = time.Millisecond
+	original := []LogEntry{{}, {Term: 1, Command: "a"}}
+	n.log = slices.Clone(original)
+
+	reply := n.AppendEntries(AppendEntriesArgs{
+		Term:         3,
+		PrevLogIndex: 1,
+		PrevLogTerm:  2,
+		Entries:      []LogEntry{{Term: 3, Command: "b"}},
+	})
+
+	if reply.Success || reply.Term != 3 || n.currentTerm != 3 || n.role != Follower {
+		t.Fatalf("reply=%+v term=%d role=%v, want rejection as a follower in term 3",
+			reply, n.currentTerm, n.role)
+	}
+	if n.electionRemaining < 350*time.Millisecond {
+		t.Fatalf("election timeout was not reset: %v", n.electionRemaining)
+	}
+	if !slices.Equal(n.log, original) {
+		t.Fatalf("log = %+v, want unchanged log %+v", n.log, original)
+	}
+}
+
+func TestAppendEntriesRepairsConflictingSuffix(t *testing.T) {
+	n := NewNode(0)
+	n.currentTerm = 2
+	original := []LogEntry{
+		{},
+		{Term: 1, Command: "a"},
+		{Term: 2, Command: "old"},
+		{Term: 2, Command: "extra"},
+	}
+	n.log = slices.Clone(original)
+
+	args := AppendEntriesArgs{Term: 3, PrevLogIndex: 1, PrevLogTerm: 1}
+	reply := n.AppendEntries(args)
+	if !reply.Success || !slices.Equal(n.log, original) {
+		t.Fatalf("heartbeat should preserve the suffix: reply=%+v log=%+v", reply, n.log)
+	}
+
+	args.Entries = []LogEntry{{Term: 3, Command: "b"}}
+	want := []LogEntry{{}, {Term: 1, Command: "a"}, {Term: 3, Command: "b"}}
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		reply := n.AppendEntries(args)
+		if !reply.Success || !slices.Equal(n.log, want) {
+			t.Fatalf("attempt %d: reply=%+v log=%+v, want successful append with log %+v",
+				attempt, reply, n.log, want)
+		}
 	}
 }

@@ -21,6 +21,7 @@ type Node struct {
 	electionRemaining  time.Duration
 	heartbeatRemaining time.Duration
 	isolated           bool
+	log                []LogEntry
 }
 
 func NewNode(id int) *Node {
@@ -28,6 +29,7 @@ func NewNode(id int) *Node {
 		id:                id,
 		voteFor:           -1,
 		electionRemaining: randomElectionTimeout(),
+		log:               []LogEntry{{Term: 0, Command: ""}},
 	}
 }
 
@@ -138,8 +140,16 @@ func randomElectionTimeout() time.Duration {
 	return time.Millisecond * time.Duration((350 + rand.IntN(250)))
 }
 
+type LogEntry struct {
+	Term    int
+	Command string
+}
+
 type AppendEntriesArgs struct {
-	Term int
+	Term         int
+	PrevLogIndex int
+	PrevLogTerm  int
+	Entries      []LogEntry
 }
 
 type AppendEntriesReply struct {
@@ -160,6 +170,20 @@ func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	}
 	if success {
 		n.electionRemaining = randomElectionTimeout()
+		if args.PrevLogIndex >= 0 && args.PrevLogIndex < len(n.log) && args.PrevLogTerm == n.log[args.PrevLogIndex].Term {
+			for i := range args.Entries {
+				if len(n.log) <= args.PrevLogIndex+i+1 {
+					n.log = append(n.log, args.Entries[i:]...)
+					break
+				}
+				if n.log[args.PrevLogIndex+i+1].Term != args.Entries[i].Term {
+					n.log = append(n.log[:args.PrevLogIndex+i+1], args.Entries[i:]...)
+					break
+				}
+			}
+		} else {
+			success = false
+		}
 	}
 	return AppendEntriesReply{
 		Term:    n.currentTerm,
