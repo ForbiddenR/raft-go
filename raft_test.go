@@ -1,0 +1,246 @@
+package main
+
+import (
+	"testing"
+	"time"
+)
+
+func TestNewNode(t *testing.T) {
+	n := NewNode(2)
+
+	if n.id != 2 {
+		t.Errorf("id = %d, want 2", n.id)
+	}
+	if n.role != Follower {
+		t.Errorf("role = %v, want Follower", n.role)
+	}
+	if n.currentTerm != 0 || n.voteFor != -1 {
+		t.Errorf("term = %d, voteFor = %d, want 0 and -1", n.currentTerm, n.voteFor)
+	}
+}
+
+func TestRequestVote(t *testing.T) {
+	n := NewNode(0)
+	n.currentTerm = 2
+	n.role = Candidate
+	n.voteFor = 0
+
+	tests := []struct {
+		name      string
+		args      RequestVoteArgs
+		wantReply RequestVoteReply
+		wantRole  Role
+		wantVote  int
+	}{
+		{
+			name:      "refuse vote requests with old term",
+			args:      RequestVoteArgs{Term: 1, CandidateID: 1},
+			wantReply: RequestVoteReply{Term: 2, VoteGranted: false},
+			wantRole:  Candidate,
+			wantVote:  0,
+		},
+		{
+			name:      "refuse vote requests in same term",
+			args:      RequestVoteArgs{Term: 2, CandidateID: 1},
+			wantReply: RequestVoteReply{Term: 2, VoteGranted: false},
+			wantRole:  Candidate,
+			wantVote:  0,
+		},
+		{
+			name:      "vote and enter new term",
+			args:      RequestVoteArgs{Term: 3, CandidateID: 1},
+			wantReply: RequestVoteReply{Term: 3, VoteGranted: true},
+			wantRole:  Follower,
+			wantVote:  1,
+		},
+		{
+			name:      "agree the vote requests from the same candidate",
+			args:      RequestVoteArgs{Term: 3, CandidateID: 1},
+			wantReply: RequestVoteReply{Term: 3, VoteGranted: true},
+			wantRole:  Follower,
+			wantVote:  1,
+		},
+		{
+			name:      "refuse other vote requests by other candidates with different id",
+			args:      RequestVoteArgs{Term: 3, CandidateID: 2},
+			wantReply: RequestVoteReply{Term: 3, VoteGranted: false},
+			wantRole:  Follower,
+			wantVote:  1,
+		},
+	}
+
+	for _, tt := range tests {
+		got := n.RequestVote(tt.args)
+		if got != tt.wantReply {
+			t.Fatalf("%s: reply = %+v, want %+v", tt.name, got, tt.wantReply)
+		}
+		if n.currentTerm != tt.wantReply.Term || n.role != tt.wantRole || n.voteFor != tt.wantVote {
+			t.Fatalf("%s: term=%d role=%v voteFor=%d, want term=%d role=%v voteFor=%d",
+				tt.name, n.currentTerm, n.role, n.voteFor,
+				tt.wantReply.Term, tt.wantRole, tt.wantVote)
+		}
+	}
+}
+
+func TestStartElection(t *testing.T) {
+	t.Run("wins a majority in a three-node cluster", func(t *testing.T) {
+		n := NewNode(0)
+		peers := []*Node{n, NewNode(1), NewNode(2)}
+
+		n.StartElection(peers)
+
+		if n.role != Leader || n.currentTerm != 1 || n.voteFor != 0 {
+			t.Fatalf("got role=%v term=%d voteFor=%d, want Leader, 1, 0",
+				n.role, n.currentTerm, n.voteFor)
+		}
+	})
+
+	t.Run("two votes are insufficient in a four-node cluster", func(t *testing.T) {
+		n := NewNode(0)
+		peers := []*Node{n, NewNode(1), NewNode(2), NewNode(3)}
+		for _, peer := range peers[1:3] {
+			peer.currentTerm = 1
+			peer.voteFor = peer.id
+		}
+
+		n.StartElection(peers)
+
+		if n.role != Candidate || n.currentTerm != 1 || n.voteFor != 0 {
+			t.Fatalf("got role=%v term=%d voteFor=%d, want Candidate, 1, 0",
+				n.role, n.currentTerm, n.voteFor)
+		}
+	})
+
+	t.Run("steps down after receiving a higher term", func(t *testing.T) {
+		n := NewNode(0)
+		ahead := NewNode(1)
+		ahead.currentTerm = 3
+		peers := []*Node{n, ahead, NewNode(2)}
+
+		n.StartElection(peers)
+
+		if n.role != Follower || n.currentTerm != 3 || n.voteFor != -1 {
+			t.Fatalf("got role=%v term=%d voteFor=%d, want Follower, 3, -1",
+				n.role, n.currentTerm, n.voteFor)
+		}
+	})
+}
+
+func TestElectionTimeout(t *testing.T) {
+	n := NewNode(0)
+	peers := []*Node{n, NewNode(1), NewNode(2)}
+	n.electionRemaining = 400 * time.Millisecond
+
+	n.Tick(399*time.Millisecond, peers)
+	if n.role != Follower || n.currentTerm != 0 {
+		t.Fatalf("before timeout: role=%v term=%d, want Follower in term 0",
+			n.role, n.currentTerm)
+	}
+
+	n.Tick(time.Millisecond, peers)
+	if n.role != Leader || n.currentTerm != 1 {
+		t.Fatalf("at timeout: role=%v term=%d, want Leader in term 1",
+			n.role, n.currentTerm)
+	}
+
+	n.Tick(time.Second, peers)
+	if n.role != Leader || n.currentTerm != 1 {
+		t.Fatalf("after another tick: role=%v term=%d, want Leader in term 1",
+			n.role, n.currentTerm)
+	}
+}
+
+func TestElectionTimeoutRetriesAfterLosing(t *testing.T) {
+	n := NewNode(0)
+	peers := []*Node{n, NewNode(1), NewNode(2)}
+	for _, peer := range peers[1:] {
+		peer.currentTerm = 1
+		peer.voteFor = peer.id
+	}
+	n.electionRemaining = time.Millisecond
+
+	n.Tick(time.Millisecond, peers)
+	if n.role != Candidate || n.currentTerm != 1 {
+		t.Fatalf("after first election: role=%v term=%d, want Candidate in term 1",
+			n.role, n.currentTerm)
+	}
+	if n.electionRemaining < 350*time.Millisecond || n.electionRemaining >= 600*time.Millisecond {
+		t.Fatalf("retry timeout = %v, want a value in [350ms, 600ms)",
+			n.electionRemaining)
+	}
+
+	n.Tick(n.electionRemaining, peers)
+	if n.role != Leader || n.currentTerm != 2 {
+		t.Fatalf("after retry: role=%v term=%d, want Leader in term 2",
+			n.role, n.currentTerm)
+	}
+}
+
+func TestRequestVoteResetsElectionTimeoutOnlyOnGrant(t *testing.T) {
+	n := NewNode(0)
+	n.currentTerm = 1
+	n.electionRemaining = time.Millisecond
+
+	first := n.RequestVote(RequestVoteArgs{Term: 1, CandidateID: 1})
+	if !first.VoteGranted || n.electionRemaining < 350*time.Millisecond {
+		t.Fatalf("granted vote should reset the timeout: reply=%+v remaining=%v",
+			first, n.electionRemaining)
+	}
+
+	before := n.electionRemaining
+	second := n.RequestVote(RequestVoteArgs{Term: 1, CandidateID: 2})
+	if second.VoteGranted || n.electionRemaining != before {
+		t.Fatalf("rejected vote should preserve the timeout: reply=%+v remaining=%v, want %v",
+			second, n.electionRemaining, before)
+	}
+}
+
+func TestAppendEntriesHeartbeat(t *testing.T) {
+	n := NewNode(0)
+	n.currentTerm = 2
+	n.role = Candidate
+	n.voteFor = 0
+	n.electionRemaining = time.Millisecond
+
+	stale := n.AppendEntries(AppendEntriesArgs{Term: 1})
+	if stale.Success || stale.Term != 2 || n.currentTerm != 2 ||
+		n.role != Candidate || n.voteFor != 0 || n.electionRemaining != time.Millisecond {
+		t.Fatalf("stale heartbeat: reply=%+v node=%+v", stale, n)
+	}
+
+	current := n.AppendEntries(AppendEntriesArgs{Term: 2})
+	if !current.Success || current.Term != 2 || n.currentTerm != 2 ||
+		n.role != Follower || n.voteFor != 0 || n.electionRemaining < 350*time.Millisecond {
+		t.Fatalf("current-term heartbeat: reply=%+v node=%+v", current, n)
+	}
+
+	higher := n.AppendEntries(AppendEntriesArgs{Term: 3})
+	if !higher.Success || higher.Term != 3 || n.currentTerm != 3 ||
+		n.role != Follower || n.voteFor != -1 {
+		t.Fatalf("higher-term heartbeat: reply=%+v node=%+v", higher, n)
+	}
+}
+
+func TestHeartbeatsKeepLeaderStable(t *testing.T) {
+	leader := NewNode(0)
+	peers := []*Node{leader, NewNode(1), NewNode(2)}
+	leader.StartElection(peers)
+
+	// Advance the cluster by two seconds in 10 ms steps.
+	for range 200 {
+		for _, peer := range peers {
+			peer.Tick(10*time.Millisecond, peers)
+		}
+	}
+
+	for _, peer := range peers {
+		wantRole := Follower
+		if peer == leader {
+			wantRole = Leader
+		}
+		if peer.role != wantRole || peer.currentTerm != 1 {
+			t.Fatalf("node %d: role=%v term=%d, want role=%v term=1",
+				peer.id, peer.role, peer.currentTerm, wantRole)
+		}
+	}
+}
