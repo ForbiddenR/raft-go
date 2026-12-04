@@ -34,8 +34,10 @@ func NewNode(id int) *Node {
 }
 
 type RequestVoteArgs struct {
-	Term        int
-	CandidateID int
+	Term         int
+	CandidateID  int
+	LastLogIndex int
+	LastLogTerm  int
 }
 
 type RequestVoteReply struct {
@@ -44,18 +46,22 @@ type RequestVoteReply struct {
 }
 
 func (n *Node) RequestVote(args RequestVoteArgs) RequestVoteReply {
-	var voteGranted bool
+	var increaseTerm, voteGranted bool
 	if n.currentTerm < args.Term {
-		voteGranted = true
 		n.currentTerm = args.Term
 		n.role = Follower
-		n.voteFor = args.CandidateID
+		increaseTerm, voteGranted = true, true
 	} else if n.currentTerm == args.Term && (n.voteFor == -1 || n.voteFor == args.CandidateID) {
 		voteGranted = true
-		n.voteFor = args.CandidateID
+	}
+	if n.log[len(n.log)-1].Term > args.LastLogTerm || ((n.log[len(n.log)-1].Term == args.LastLogTerm) && len(n.log)-1 > args.LastLogIndex) {
+		voteGranted = false
 	}
 	if voteGranted {
+		n.voteFor = args.CandidateID
 		n.electionRemaining = randomElectionTimeout()
+	} else if increaseTerm {
+		n.voteFor = -1
 	}
 	return RequestVoteReply{
 		Term:        n.currentTerm,
@@ -83,8 +89,10 @@ func (n *Node) StartElection(peers []*Node) {
 			continue
 		}
 		response := peer.RequestVote(RequestVoteArgs{
-			Term:        n.currentTerm,
-			CandidateID: n.id,
+			Term:         n.currentTerm,
+			CandidateID:  n.id,
+			LastLogTerm:  n.log[len(n.log)-1].Term,
+			LastLogIndex: len(n.log) - 1,
 		})
 		if response.Term > n.currentTerm {
 			n.currentTerm = response.Term

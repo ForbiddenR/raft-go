@@ -355,3 +355,45 @@ func TestAppendEntriesRepairsConflictingSuffix(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestVoteChecksLogFreshness(t *testing.T) {
+	tests := []struct {
+		name         string
+		lastLogTerm  int
+		lastLogIndex int
+		wantGranted  bool
+	}{
+		{name: "rejects a longer log with an older term", lastLogTerm: 1, lastLogIndex: 5},
+		{name: "rejects a shorter log with the same term", lastLogTerm: 2, lastLogIndex: 1},
+		{name: "accepts an equally up-to-date log", lastLogTerm: 2, lastLogIndex: 2, wantGranted: true},
+		{name: "accepts a shorter log with a newer term", lastLogTerm: 3, lastLogIndex: 1, wantGranted: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := NewNode(0)
+			n.currentTerm = 3
+			n.role = Candidate
+			n.voteFor = 0
+			n.log = []LogEntry{{}, {Term: 1, Command: "a"}, {Term: 2, Command: "b"}}
+			n.electionRemaining = time.Millisecond
+
+			reply := n.RequestVote(RequestVoteArgs{
+				Term:         4,
+				CandidateID:  1,
+				LastLogIndex: tt.lastLogIndex,
+				LastLogTerm:  tt.lastLogTerm,
+			})
+			if reply.Term != 4 || reply.VoteGranted != tt.wantGranted {
+				t.Fatalf("reply=%+v, want term=4 and granted=%v", reply, tt.wantGranted)
+			}
+			if n.currentTerm != 4 || n.role != Follower {
+				t.Fatalf("term=%d role=%v, want Follower in term 4", n.currentTerm, n.role)
+			}
+			if !tt.wantGranted && (n.voteFor != -1 || n.electionRemaining != time.Millisecond) {
+				t.Fatalf("rejected vote: voteFor=%d timeout=%v, want -1 and 1ms",
+					n.voteFor, n.electionRemaining)
+			}
+		})
+	}
+}
