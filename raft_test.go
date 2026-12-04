@@ -244,3 +244,57 @@ func TestHeartbeatsKeepLeaderStable(t *testing.T) {
 		}
 	}
 }
+
+func TestHeartbeatReplyFromHigherTerm(t *testing.T) {
+	leader := NewNode(0)
+	peer := NewNode(1)
+	peers := []*Node{leader, peer}
+	leader.StartElection(peers)
+	peer.currentTerm = 3
+
+	leader.Tick(0, peers)
+
+	if leader.role != Follower || leader.currentTerm != 3 || leader.voteFor != -1 {
+		t.Fatalf("role=%v term=%d voteFor=%d, want Follower, 3, -1",
+			leader.role, leader.currentTerm, leader.voteFor)
+	}
+}
+
+func TestLeaderFailoverAfterIsolation(t *testing.T) {
+	oldLeader := NewNode(0)
+	nextLeader := NewNode(1)
+	follower := NewNode(2)
+	peers := []*Node{oldLeader, nextLeader, follower}
+
+	oldLeader.StartElection(peers)
+	oldLeader.Tick(0, peers)
+
+	oldLeader.isolated = true
+	nextLeader.electionRemaining = 150 * time.Millisecond
+
+	// A heartbeat from the isolated leader must not reset the countdown.
+	oldLeader.Tick(100*time.Millisecond, peers)
+	nextLeader.Tick(150*time.Millisecond, peers)
+
+	if nextLeader.role != Leader || nextLeader.currentTerm != 2 {
+		t.Fatalf("new leader: role=%v term=%d, want Leader in term 2",
+			nextLeader.role, nextLeader.currentTerm)
+	}
+	if follower.voteFor != nextLeader.id {
+		t.Fatalf("follower voted for %d, want %d", follower.voteFor, nextLeader.id)
+	}
+
+	nextLeader.Tick(0, peers)
+	if oldLeader.role != Leader || oldLeader.currentTerm != 1 {
+		t.Fatalf("isolated leader: role=%v term=%d, want Leader in term 1",
+			oldLeader.role, oldLeader.currentTerm)
+	}
+
+	oldLeader.isolated = false
+	nextLeader.Tick(100*time.Millisecond, peers)
+
+	if oldLeader.role != Follower || oldLeader.currentTerm != 2 {
+		t.Fatalf("reconnected node: role=%v term=%d, want Follower in term 2",
+			oldLeader.role, oldLeader.currentTerm)
+	}
+}

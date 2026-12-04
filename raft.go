@@ -20,6 +20,7 @@ type Node struct {
 	voteFor            int
 	electionRemaining  time.Duration
 	heartbeatRemaining time.Duration
+	isolated           bool
 }
 
 func NewNode(id int) *Node {
@@ -72,8 +73,11 @@ func (n *Node) StartElection(peers []*Node) {
 		return
 	}
 
+	if n.isolated {
+		return
+	}
 	for _, peer := range peers {
-		if peer.id == n.id {
+		if peer.id == n.id || peer.isolated {
 			continue
 		}
 		response := peer.RequestVote(RequestVoteArgs{
@@ -105,8 +109,11 @@ func (n *Node) Tick(elapsed time.Duration, peers []*Node) {
 	if n.role == Leader {
 		if n.heartbeatRemaining -= elapsed; n.heartbeatRemaining <= 0 {
 			n.heartbeatRemaining = 100 * time.Millisecond
+			if n.isolated {
+				return
+			}
 			for _, peer := range peers {
-				if peer.id == n.id {
+				if peer.id == n.id || peer.isolated {
 					continue
 				}
 				response := peer.AppendEntries(AppendEntriesArgs{
