@@ -54,7 +54,8 @@ func (n *Node) RequestVote(args RequestVoteArgs) RequestVoteReply {
 	} else if n.currentTerm == args.Term && (n.voteFor == -1 || n.voteFor == args.CandidateID) {
 		voteGranted = true
 	}
-	if n.log[len(n.log)-1].Term > args.LastLogTerm || ((n.log[len(n.log)-1].Term == args.LastLogTerm) && len(n.log)-1 > args.LastLogIndex) {
+	logLen := len(n.log)
+	if n.log[logLen-1].Term > args.LastLogTerm || ((n.log[logLen-1].Term == args.LastLogTerm) && logLen-1 > args.LastLogIndex) {
 		voteGranted = false
 	}
 	if voteGranted {
@@ -88,11 +89,12 @@ func (n *Node) StartElection(peers []*Node) {
 		if peer.id == n.id || peer.isolated {
 			continue
 		}
+		lastLogIndex := len(n.log) - 1
 		response := peer.RequestVote(RequestVoteArgs{
 			Term:         n.currentTerm,
 			CandidateID:  n.id,
-			LastLogTerm:  n.log[len(n.log)-1].Term,
-			LastLogIndex: len(n.log) - 1,
+			LastLogTerm:  n.log[lastLogIndex].Term,
+			LastLogIndex: lastLogIndex,
 		})
 		if response.Term > n.currentTerm {
 			n.currentTerm = response.Term
@@ -178,14 +180,16 @@ func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	}
 	if success {
 		n.electionRemaining = randomElectionTimeout()
-		if args.PrevLogIndex >= 0 && args.PrevLogIndex < len(n.log) && args.PrevLogTerm == n.log[args.PrevLogIndex].Term {
+		logLen := len(n.log)
+		if args.PrevLogIndex >= 0 && args.PrevLogIndex < logLen && args.PrevLogTerm == n.log[args.PrevLogIndex].Term {
 			for i := range args.Entries {
-				if len(n.log) <= args.PrevLogIndex+i+1 {
+				currentIndex := args.PrevLogIndex + i + 1
+				if logLen <= currentIndex {
 					n.log = append(n.log, args.Entries[i:]...)
 					break
 				}
-				if n.log[args.PrevLogIndex+i+1].Term != args.Entries[i].Term {
-					n.log = append(n.log[:args.PrevLogIndex+i+1], args.Entries[i:]...)
+				if n.log[currentIndex].Term != args.Entries[i].Term {
+					n.log = append(n.log[:currentIndex], args.Entries[i:]...)
 					break
 				}
 			}
