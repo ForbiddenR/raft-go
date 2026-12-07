@@ -539,3 +539,72 @@ func TestBecomeLeaderInitializesMatchIndex(t *testing.T) {
 		t.Fatalf("follower matchIndex = %d, present=%v, want 0 and true", got, ok)
 	}
 }
+
+func TestLeaderPropagatesCommitAndAppliesInOrder(t *testing.T) {
+	leader := NewNode(0)
+	follower := NewNode(1)
+	peers := []*Node{leader, follower}
+	leader.StartElection(peers)
+
+	for _, command := range []string{"a", "b"} {
+		if _, accepted := leader.Propose(command); !accepted {
+			t.Fatalf("leader rejected command %q", command)
+		}
+	}
+
+	want := []string{"a", "b"}
+	leader.Tick(0, peers)
+
+	if leader.commitIndex != 2 || leader.lastApplied != 2 || !slices.Equal(leader.applied, want) {
+		t.Fatalf("leader commit=%d lastApplied=%d applied=%v, want 2, 2, %v",
+			leader.commitIndex, leader.lastApplied, leader.applied, want)
+	}
+	if len(follower.log) != 3 || follower.commitIndex != 0 || len(follower.applied) != 0 {
+		t.Fatalf("follower log=%v commit=%d applied=%v, want both entries stored and none applied",
+			follower.log, follower.commitIndex, follower.applied)
+	}
+
+	for round := 1; round <= 2; round++ {
+		leader.Tick(100*time.Millisecond, peers)
+		if follower.commitIndex != 2 || follower.lastApplied != 2 || !slices.Equal(follower.applied, want) {
+			t.Fatalf("round %d: follower commit=%d lastApplied=%d applied=%v, want 2, 2, %v",
+				round, follower.commitIndex, follower.lastApplied, follower.applied, want)
+		}
+	}
+}
+
+func TestFollowerCommitsOnlyThroughMatchedEntries(t *testing.T) {
+	n := NewNode(0)
+	n.currentTerm = 2
+	n.log = []LogEntry{
+		{},
+		{Term: 1, Command: "shared"},
+		{Term: 1, Command: "unconfirmed"},
+	}
+
+	args := AppendEntriesArgs{
+		Term:         2,
+		PrevLogIndex: 1,
+		PrevLogTerm:  2,
+		LeaderCommit: 2,
+	}
+	if reply := n.AppendEntries(args); reply.Success || n.commitIndex != 0 || len(n.applied) != 0 {
+		t.Fatalf("mismatched prefix: reply=%+v commit=%d applied=%v", reply, n.commitIndex, n.applied)
+	}
+
+	args.PrevLogTerm = 1
+	if reply := n.AppendEntries(args); !reply.Success {
+		t.Fatalf("matching heartbeat was rejected: %+v", reply)
+	}
+
+	args.LeaderCommit = 0
+	if reply := n.AppendEntries(args); !reply.Success {
+		t.Fatalf("heartbeat with a lower commit index was rejected: %+v", reply)
+	}
+
+	want := []string{"shared"}
+	if n.commitIndex != 1 || n.lastApplied != 1 || !slices.Equal(n.applied, want) {
+		t.Fatalf("commit=%d lastApplied=%d applied=%v, want 1, 1, %v",
+			n.commitIndex, n.lastApplied, n.applied, want)
+	}
+}

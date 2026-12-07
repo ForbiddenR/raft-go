@@ -27,6 +27,9 @@ type Node struct {
 	nextIndex   map[int]int
 	matchIndex  map[int]int
 
+	lastApplied int
+	applied     []string
+
 	isolated bool
 	log      []LogEntry
 }
@@ -38,6 +41,7 @@ func NewNode(id int) *Node {
 		electionRemaining: randomElectionTimeout(),
 		nextIndex:         make(map[int]int),
 		matchIndex:        map[int]int{id: 0},
+		applied:           make([]string, 0),
 		log:               []LogEntry{{Term: 0, Command: ""}},
 	}
 }
@@ -164,6 +168,7 @@ func (n *Node) Tick(elapsed time.Duration, peers []*Node) {
 					Term:         n.currentTerm,
 					PrevLogIndex: next - 1,
 					PrevLogTerm:  n.log[next-1].Term,
+					LeaderCommit: n.commitIndex,
 					Entries:      n.log[next:],
 				})
 				if response.Term > n.currentTerm {
@@ -190,6 +195,13 @@ func (n *Node) Tick(elapsed time.Duration, peers []*Node) {
 	}
 }
 
+func (n *Node) applyCommitted() {
+	for n.lastApplied < n.commitIndex {
+		n.lastApplied++
+		n.applied = append(n.applied, n.log[n.lastApplied].Command)
+	}
+}
+
 func (n *Node) advanceCommit() {
 	matchSlice := slices.Collect(maps.Values(n.matchIndex))
 	slices.Sort(matchSlice)
@@ -202,6 +214,7 @@ func (n *Node) advanceCommit() {
 		}
 		if quorumValue >= i {
 			n.commitIndex = i
+			n.applyCommitted()
 			break
 		}
 	}
@@ -220,6 +233,7 @@ type AppendEntriesArgs struct {
 	Term         int
 	PrevLogIndex int
 	PrevLogTerm  int
+	LeaderCommit int
 	Entries      []LogEntry
 }
 
@@ -253,6 +267,11 @@ func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 					n.log = append(n.log[:currentIndex], args.Entries[i:]...)
 					break
 				}
+			}
+			lastIndex := min(args.LeaderCommit, args.PrevLogIndex+len(args.Entries))
+			if lastIndex > n.commitIndex {
+				n.commitIndex = lastIndex
+				n.applyCommitted()
 			}
 		} else {
 			success = false
