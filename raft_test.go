@@ -436,6 +436,7 @@ func TestLeaderBacktracksForLaggingFollower(t *testing.T) {
 	voter.currentTerm = 2
 
 	leader.StartElection(peers)
+	t.Logf("%+v\n", leader)
 	if index, accepted := leader.Propose("c"); !accepted || index != 3 {
 		t.Fatalf("proposal: index=%d accepted=%v, want 3 and true", index, accepted)
 	}
@@ -827,5 +828,209 @@ func TestAppendEntriesPersistsHigherTermOnRejection(t *testing.T) {
 	if restarted.currentTerm != 3 || restarted.voteFor != -1 {
 		t.Fatalf("restored term=%d voteFor=%d, want 3 and -1",
 			restarted.currentTerm, restarted.voteFor)
+	}
+}
+
+func TestRestartedFollowerCatchesUp(t *testing.T) {
+	leader := NewNode(0)
+	voter := NewNode(1)
+	store := &Persister{}
+	follower, err := NewNodeWithPersister(2, store)
+	if err != nil {
+		t.Fatalf("create follower: %v", err)
+	}
+	peers := []*Node{leader, voter, follower}
+	leader.StartElection(peers)
+
+	if _, accepted := leader.Propose("a"); !accepted {
+		t.Fatal("leader rejected a")
+	}
+	leader.Tick(0, peers)
+	leader.Tick(100*time.Millisecond, peers)
+	if !slices.Equal(follower.applied, []string{"a"}) {
+		t.Fatalf("before crash: applied=%v, want [a]", follower.applied)
+	}
+
+	follower.isolated = true
+	if _, accepted := leader.Propose("b"); !accepted {
+		t.Fatal("leader rejected b")
+	}
+	leader.Tick(100*time.Millisecond, peers)
+	if leader.commitIndex != 2 {
+		t.Fatalf("commitIndex while follower is down = %d, want 2", leader.commitIndex)
+	}
+
+	restarted, err := NewNodeWithPersister(2, store)
+	if err != nil {
+		t.Fatalf("restart follower: %v", err)
+	}
+	wantPrefix := []LogEntry{{}, {Term: 1, Command: "a"}}
+	if !slices.Equal(restarted.log, wantPrefix) || restarted.currentTerm != 1 {
+		t.Fatalf("restored log=%+v term=%d, want log=%+v term=1",
+			restarted.log, restarted.currentTerm, wantPrefix)
+	}
+	if restarted.commitIndex != 0 || restarted.lastApplied != 0 || len(restarted.applied) != 0 {
+		t.Fatalf("restored commit=%d lastApplied=%d applied=%v, want empty application state",
+			restarted.commitIndex, restarted.lastApplied, restarted.applied)
+	}
+
+	peers[2] = restarted
+	leader.Tick(100*time.Millisecond, peers)
+	leader.Tick(100*time.Millisecond, peers)
+
+	wantApplied := []string{"a", "b"}
+	for _, n := range peers {
+		if n.commitIndex != 2 || n.lastApplied != 2 || !slices.Equal(n.applied, wantApplied) {
+			t.Fatalf("node %d: commit=%d lastApplied=%d applied=%v, want 2, 2, %v",
+				n.id, n.commitIndex, n.lastApplied, n.applied, wantApplied)
+		}
+	}
+}
+
+func TestRequestVoteUsesAbsoluteLogIndex(t *testing.T) {
+	n := NewNode(0)
+	n.currentTerm = 4
+	n.logBase = 5
+	n.log = []LogEntry{{Term: 2}, {Term: 3, Command: "a"}}
+
+	args := RequestVoteArgs{
+		Term:         4,
+		CandidateID:  1,
+		LastLogTerm:  3,
+		LastLogIndex: 5,
+	}
+	if reply := n.RequestVote(args); reply.VoteGranted {
+		t.Fatalf("granted vote to a candidate ending at index 5: %+v", reply)
+	}
+
+	args.LastLogIndex = 6
+	if reply := n.RequestVote(args); !reply.VoteGranted {
+		t.Fatalf("rejected an equally up-to-date candidate ending at index 6: %+v", reply)
+	}
+}
+
+func TestElectionSendsAbsoluteLogIndex(t *testing.T) {
+	candidate := NewNode(0)
+	voter := NewNode(1)
+	peers := []*Node{candidate, voter}
+	for _, n := range peers {
+		n.currentTerm = 4
+		n.logBase = 5
+		n.log = []LogEntry{{Term: 2}, {Term: 3, Command: "a"}}
+	}
+
+	candidate.StartElection(peers)
+
+	if candidate.role != Leader || voter.voteFor != candidate.id {
+		t.Fatalf("candidate role=%v voter voteFor=%d, want Leader and vote for %d",
+			candidate.role, voter.voteFor, candidate.id)
+	}
+}
+
+func TestReplicateAndCommitAfterLogBase(t *testing.T) {
+	leader := NewNode(0)
+	follower := NewNode(1)
+	peers := []*Node{leader, follower}
+	prefix := []string{"a", "b", "c", "d", "e"}
+
+	for _, n := range peers {
+		n.currentTerm = 2
+		n.logBase = 5
+		n.log = []LogEntry{{Term: 2}}
+		n.commitIndex = 5
+		n.lastApplied = 5
+		n.applied = slices.Clone(prefix)
+	}
+
+	leader.StartElection(peers)
+	if index, accepted := leader.Propose("f"); index != 6 || !accepted {
+		t.Fatalf("proposal: index=%d accepted=%v, want 6 and true", index, accepted)
+	}
+
+	leader.Tick(0, peers)
+	leader.Tick(100*time.Millisecond, peers)
+
+	want := append(prefix, "f")
+	for _, n := range peers {
+		if n.commitIndex != 6 || n.lastApplied != 6 || !slices.Equal(n.applied, want) {
+			t.Fatalf("node %d: commit=%d lastApplied=%d applied=%v, want 6, 6, %v",
+				n.id, n.commitIndex, n.lastApplied, n.applied, want)
+		}
+	}
+	if leader.matchIndex[follower.id] != 6 || leader.nextIndex[follower.id] != 7 {
+		t.Fatalf("follower matchIndex=%d nextIndex=%d, want 6 and 7",
+			leader.matchIndex[follower.id], leader.nextIndex[follower.id])
+	}
+}
+
+func TestAppendEntriesRejectsIndexBeforeLogBase(t *testing.T) {
+	n := NewNode(0)
+	n.currentTerm = 2
+	n.logBase = 5
+	n.log = []LogEntry{{Term: 2}}
+
+	reply := n.AppendEntries(AppendEntriesArgs{
+		Term:         2,
+		PrevLogIndex: 4,
+		PrevLogTerm:  2,
+	})
+	if reply.Success || len(n.log) != 1 {
+		t.Fatalf("reply=%+v log=%+v, want rejection with the boundary entry intact",
+			reply, n.log)
+	}
+}
+
+func TestSnapshotCompactsLogAndRestoresAppliedPrefix(t *testing.T) {
+	store := &Persister{}
+	n, err := NewNodeWithPersister(0, store)
+	if err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	n.StartElection([]*Node{n})
+
+	for _, command := range []string{"a", "b", "c"} {
+		if _, accepted := n.Propose(command); !accepted {
+			t.Fatalf("leader rejected %q", command)
+		}
+	}
+
+	if n.Snapshot(4) {
+		t.Fatal("snapshot accepted an unapplied index")
+	}
+	if !n.Snapshot(2) {
+		t.Fatal("snapshot rejected applied index 2")
+	}
+	if n.Snapshot(1) {
+		t.Fatal("snapshot moved the boundary backwards")
+	}
+
+	wantLog := []LogEntry{{Term: 1}, {Term: 1, Command: "c"}}
+	if n.logBase != 2 || n.lastLogIndex() != 3 || !slices.Equal(n.log, wantLog) {
+		t.Fatalf("compacted base=%d lastIndex=%d log=%+v, want 2, 3, %+v",
+			n.logBase, n.lastLogIndex(), n.log, wantLog)
+	}
+	if !slices.Equal(n.applied, []string{"a", "b", "c"}) || n.lastApplied != 3 {
+		t.Fatalf("live applied=%v lastApplied=%d, want [a b c] and 3", n.applied, n.lastApplied)
+	}
+
+	restarted, err := NewNodeWithPersister(0, store)
+	if err != nil {
+		t.Fatalf("restore snapshot: %v", err)
+	}
+	if restarted.logBase != 2 || !slices.Equal(restarted.log, wantLog) {
+		t.Fatalf("restored base=%d log=%+v, want 2 and %+v", restarted.logBase, restarted.log, wantLog)
+	}
+	if restarted.commitIndex != 2 || restarted.lastApplied != 2 ||
+		!slices.Equal(restarted.applied, []string{"a", "b"}) {
+		t.Fatalf("restored commit=%d lastApplied=%d applied=%v, want 2, 2, [a b]",
+			restarted.commitIndex, restarted.lastApplied, restarted.applied)
+	}
+
+	restarted.StartElection([]*Node{restarted})
+	if index, accepted := restarted.Propose("d"); index != 4 || !accepted {
+		t.Fatalf("proposal after restart: index=%d accepted=%v, want 4 and true", index, accepted)
+	}
+	if !slices.Equal(restarted.applied, []string{"a", "b", "c", "d"}) {
+		t.Fatalf("applied after restart=%v, want [a b c d]", restarted.applied)
 	}
 }

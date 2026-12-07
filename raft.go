@@ -31,10 +31,12 @@ type Node struct {
 
 	lastApplied int
 	applied     []string
+	snapshot    []string
 
 	p *Persister
 
 	isolated bool
+	logBase  int
 	log      []LogEntry
 }
 
@@ -86,9 +88,9 @@ func (n *Node) RequestVote(args RequestVoteArgs) RequestVoteReply {
 	} else if n.currentTerm == args.Term && (n.voteFor == -1 || n.voteFor == args.CandidateID) {
 		voteGranted = true
 	}
-	logLen := len(n.log)
-	if n.log[logLen-1].Term > args.LastLogTerm ||
-		((n.log[logLen-1].Term == args.LastLogTerm) && logLen-1 > args.LastLogIndex) {
+	lastLogIndex := len(n.log) - 1
+	if n.log[lastLogIndex].Term > args.LastLogTerm ||
+		((n.log[lastLogIndex].Term == args.LastLogTerm) && n.lastLogIndex() > args.LastLogIndex) {
 		voteGranted = false
 	}
 	if voteGranted {
@@ -125,12 +127,11 @@ func (n *Node) StartElection(peers []*Node) {
 		if peer.id == n.id || peer.isolated {
 			continue
 		}
-		lastLogIndex := len(n.log) - 1
 		response := peer.RequestVote(RequestVoteArgs{
 			Term:         n.currentTerm,
 			CandidateID:  n.id,
-			LastLogTerm:  n.log[lastLogIndex].Term,
-			LastLogIndex: lastLogIndex,
+			LastLogTerm:  n.log[len(n.log)-1].Term,
+			LastLogIndex: n.lastLogIndex(),
 		})
 		if response.Term > n.currentTerm {
 			n.currentTerm = response.Term
@@ -159,19 +160,19 @@ func (n *Node) becomeLeader(peers []*Node) {
 		n.matchIndex[i] = 0
 	}
 	for _, p := range peers {
-		n.nextIndex[p.id] = len(n.log)
+		n.nextIndex[p.id] = n.lastLogIndex() + 1
 		n.matchIndex[p.id] = 0
 	}
-	n.matchIndex[n.id] = len(n.log) - 1
+	n.matchIndex[n.id] = n.lastLogIndex()
 }
 
 func (n *Node) Propose(command string) (index int, accepted bool) {
 	if n.role == Leader {
 		n.log = append(n.log, LogEntry{Term: n.currentTerm, Command: command})
 		n.persist()
-		n.matchIndex[n.id] = len(n.log) - 1
+		n.matchIndex[n.id] = n.lastLogIndex()
 		n.advanceCommit()
-		return len(n.log) - 1, true
+		return n.lastLogIndex(), true
 	}
 	return 0, false
 }
@@ -187,13 +188,17 @@ func (n *Node) Tick(elapsed time.Duration, peers []*Node) {
 				if peer.id == n.id || peer.isolated {
 					continue
 				}
-				next := n.nextIndex[peer.id]
+				prevLogIndex := n.nextIndex[peer.id] - 1
+				if prevLogIndex < n.logBase {
+					continue
+				}
+				entries := n.log[n.logOffset(prevLogIndex+1):]
 				response := peer.AppendEntries(AppendEntriesArgs{
 					Term:         n.currentTerm,
-					PrevLogIndex: next - 1,
-					PrevLogTerm:  n.log[next-1].Term,
+					PrevLogIndex: prevLogIndex,
+					PrevLogTerm:  n.log[n.logOffset(prevLogIndex)].Term,
 					LeaderCommit: n.commitIndex,
-					Entries:      n.log[next:],
+					Entries:      entries,
 				})
 				if response.Term > n.currentTerm {
 					n.role = Follower
@@ -203,13 +208,11 @@ func (n *Node) Tick(elapsed time.Duration, peers []*Node) {
 					break
 				}
 				if response.Success {
-					n.nextIndex[peer.id] = len(n.log)
-					n.matchIndex[peer.id] = len(n.log) - 1
+					n.nextIndex[peer.id] = prevLogIndex + len(entries) + 1
+					n.matchIndex[peer.id] = prevLogIndex + len(entries)
 					n.advanceCommit()
-				} else {
-					if next > 1 {
-						n.nextIndex[peer.id] = next - 1
-					}
+				} else if prevLogIndex >= 1 {
+					n.nextIndex[peer.id] = prevLogIndex
 				}
 			}
 		}
@@ -223,7 +226,7 @@ func (n *Node) Tick(elapsed time.Duration, peers []*Node) {
 func (n *Node) applyCommitted() {
 	for n.lastApplied < n.commitIndex {
 		n.lastApplied++
-		n.applied = append(n.applied, n.log[n.lastApplied].Command)
+		n.applied = append(n.applied, n.log[n.logOffset(n.lastApplied)].Command)
 	}
 }
 
@@ -234,11 +237,12 @@ func (n *Node) advanceCommit() {
 	quorumValue := matchSlice[len(matchSlice)-quorum]
 
 	for i, log := range slices.Backward(n.log) {
-		if i <= n.commitIndex || log.Term < n.currentTerm {
+		actualIndex := n.logBase + i
+		if actualIndex <= n.commitIndex || log.Term < n.currentTerm {
 			break
 		}
-		if quorumValue >= i {
-			n.commitIndex = i
+		if quorumValue >= actualIndex {
+			n.commitIndex = actualIndex
 			n.applyCommitted()
 			break
 		}
@@ -282,9 +286,10 @@ func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 	if success {
 		n.electionRemaining = randomElectionTimeout()
 		logLen := len(n.log)
-		if args.PrevLogIndex >= 0 && args.PrevLogIndex < logLen && args.PrevLogTerm == n.log[args.PrevLogIndex].Term {
+		actualArgsLen := n.logOffset(args.PrevLogIndex)
+		if actualArgsLen >= 0 && actualArgsLen < logLen && args.PrevLogTerm == n.log[actualArgsLen].Term {
 			for i := range args.Entries {
-				currentIndex := args.PrevLogIndex + i + 1
+				currentIndex := actualArgsLen + i + 1
 				if logLen <= currentIndex {
 					n.log = append(n.log, args.Entries[i:]...)
 					changed = true
@@ -320,6 +325,8 @@ func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 type PersistentState struct {
 	CurrentTerm int
 	VoteFor     int
+	LogBase     int
+	Snapshot    []string
 	Log         []LogEntry
 }
 
@@ -327,8 +334,23 @@ func (n *Node) EncodeState() ([]byte, error) {
 	return json.Marshal(&PersistentState{
 		CurrentTerm: n.currentTerm,
 		VoteFor:     n.voteFor,
+		LogBase:     n.logBase,
+		Snapshot:    n.snapshot,
 		Log:         n.log,
 	})
+}
+
+func (n *Node) Snapshot(index int) bool {
+	if n.logBase < index && index < n.lastApplied {
+		actualIndex := n.logOffset(index)
+		n.logBase = index
+		newEntries := []LogEntry{{Term: n.log[actualIndex].Term}}
+		n.log = append(newEntries, slices.Clone(n.log[index+1:])...)
+		n.snapshot = slices.Clone(n.applied[:index])
+		n.persist()
+		return true
+	}
+	return false
 }
 
 func (n *Node) persist() {
@@ -342,19 +364,35 @@ func (n *Node) persist() {
 	n.p.Save(state)
 }
 
+func (n *Node) lastLogIndex() int {
+	return n.logBase + len(n.log) - 1
+}
+
+func (n *Node) logOffset(index int) int {
+	return index - n.logBase
+}
+
 func RestoreNode(id int, data []byte) (*Node, error) {
 	var state PersistentState
 	err := json.Unmarshal(data, &state)
 	if err != nil {
 		return nil, err
 	}
-	if len(state.Log) < 1 || state.Log[0] != (LogEntry{}) {
-		return nil, errors.New("node must contain at least one entry")
+	if state.LogBase < 0 ||
+		len(state.Snapshot) != state.LogBase ||
+		len(state.Log) < 1 ||
+		((state.LogBase == 0 && state.Log[0] != (LogEntry{})) ||
+			(state.LogBase != 0 && state.CurrentTerm != state.Log[0].Term)) {
+		return nil, errors.New("invalid state record")
 	}
 	node := NewNode(id)
 	node.currentTerm = state.CurrentTerm
 	node.voteFor = state.VoteFor
 	node.log = state.Log
+	node.logBase = state.LogBase
+	node.commitIndex = state.LogBase
+	node.applied = state.Snapshot
+	node.lastApplied = state.LogBase
 	return node, nil
 }
 
