@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json/v2"
+	"errors"
 	"maps"
 	"math/rand/v2"
 	"slices"
@@ -30,6 +32,8 @@ type Node struct {
 	lastApplied int
 	applied     []string
 
+	p *Persister
+
 	isolated bool
 	log      []LogEntry
 }
@@ -44,6 +48,21 @@ func NewNode(id int) *Node {
 		applied:           make([]string, 0),
 		log:               []LogEntry{{Term: 0, Command: ""}},
 	}
+}
+
+func NewNodeWithPersister(id int, p *Persister) (*Node, error) {
+	var node *Node
+	var err error
+	if p == nil || len(p.Read()) == 0 {
+		node = NewNode(id)
+	} else {
+		node, err = RestoreNode(id, p.Read())
+		if err != nil {
+			return nil, err
+		}
+	}
+	node.p = p
+	return node, nil
 }
 
 type RequestVoteArgs struct {
@@ -75,8 +94,10 @@ func (n *Node) RequestVote(args RequestVoteArgs) RequestVoteReply {
 	if voteGranted {
 		n.voteFor = args.CandidateID
 		n.electionRemaining = randomElectionTimeout()
+		n.persist()
 	} else if increaseTerm {
 		n.voteFor = -1
+		n.persist()
 	}
 	return RequestVoteReply{
 		Term:        n.currentTerm,
@@ -89,6 +110,7 @@ func (n *Node) StartElection(peers []*Node) {
 	n.currentTerm += 1
 	n.role = Candidate
 	n.voteFor = n.id
+	n.persist()
 
 	ballot := 1
 	if len(peers)/2+1 <= ballot {
@@ -114,6 +136,7 @@ func (n *Node) StartElection(peers []*Node) {
 			n.currentTerm = response.Term
 			n.role = Follower
 			n.voteFor = -1
+			n.persist()
 			return
 		}
 		if response.VoteGranted && response.Term == n.currentTerm {
@@ -145,6 +168,7 @@ func (n *Node) becomeLeader(peers []*Node) {
 func (n *Node) Propose(command string) (index int, accepted bool) {
 	if n.role == Leader {
 		n.log = append(n.log, LogEntry{Term: n.currentTerm, Command: command})
+		n.persist()
 		n.matchIndex[n.id] = len(n.log) - 1
 		n.advanceCommit()
 		return len(n.log) - 1, true
@@ -175,6 +199,7 @@ func (n *Node) Tick(elapsed time.Duration, peers []*Node) {
 					n.role = Follower
 					n.currentTerm = response.Term
 					n.voteFor = -1
+					n.persist()
 					break
 				}
 				if response.Success {
@@ -243,7 +268,7 @@ type AppendEntriesReply struct {
 }
 
 func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
-	var success bool
+	var changed, success bool
 	if args.Term == n.currentTerm {
 		n.role = Follower
 		success = true
@@ -251,7 +276,8 @@ func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 		n.currentTerm = args.Term
 		n.role = Follower
 		n.voteFor = -1
-		success = true
+		changed, success = true, true
+
 	}
 	if success {
 		n.electionRemaining = randomElectionTimeout()
@@ -261,12 +287,17 @@ func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 				currentIndex := args.PrevLogIndex + i + 1
 				if logLen <= currentIndex {
 					n.log = append(n.log, args.Entries[i:]...)
+					changed = true
 					break
 				}
 				if n.log[currentIndex].Term != args.Entries[i].Term {
 					n.log = append(n.log[:currentIndex], args.Entries[i:]...)
+					changed = true
 					break
 				}
+			}
+			if changed {
+				n.persist()
 			}
 			lastIndex := min(args.LeaderCommit, args.PrevLogIndex+len(args.Entries))
 			if lastIndex > n.commitIndex {
@@ -274,6 +305,9 @@ func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 				n.applyCommitted()
 			}
 		} else {
+			if changed {
+				n.persist()
+			}
 			success = false
 		}
 	}
@@ -281,4 +315,57 @@ func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 		Term:    n.currentTerm,
 		Success: success,
 	}
+}
+
+type PersistentState struct {
+	CurrentTerm int
+	VoteFor     int
+	Log         []LogEntry
+}
+
+func (n *Node) EncodeState() ([]byte, error) {
+	return json.Marshal(&PersistentState{
+		CurrentTerm: n.currentTerm,
+		VoteFor:     n.voteFor,
+		Log:         n.log,
+	})
+}
+
+func (n *Node) persist() {
+	if n.p == nil {
+		return
+	}
+	state, err := n.EncodeState()
+	if err != nil {
+		panic(err)
+	}
+	n.p.Save(state)
+}
+
+func RestoreNode(id int, data []byte) (*Node, error) {
+	var state PersistentState
+	err := json.Unmarshal(data, &state)
+	if err != nil {
+		return nil, err
+	}
+	if len(state.Log) < 1 || state.Log[0] != (LogEntry{}) {
+		return nil, errors.New("node must contain at least one entry")
+	}
+	node := NewNode(id)
+	node.currentTerm = state.CurrentTerm
+	node.voteFor = state.VoteFor
+	node.log = state.Log
+	return node, nil
+}
+
+type Persister struct {
+	data []byte
+}
+
+func (p *Persister) Save(data []byte) {
+	p.data = slices.Clone(data)
+}
+
+func (p *Persister) Read() []byte {
+	return slices.Clone(p.data)
 }

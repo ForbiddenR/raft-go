@@ -665,3 +665,167 @@ func TestFailoverOverwritesUncommittedLog(t *testing.T) {
 			oldLeader.role, oldLeader.currentTerm)
 	}
 }
+
+func TestRestoreNodePreservesVoteAndLog(t *testing.T) {
+	n := NewNode(1)
+	n.currentTerm = 4
+	n.role = Candidate
+	n.voteFor = n.id
+	n.log = append(n.log, LogEntry{Term: 3, Command: "a"})
+
+	data, err := n.EncodeState()
+	if err != nil {
+		t.Fatalf("encode state: %v", err)
+	}
+
+	restored, err := RestoreNode(1, data)
+	if err != nil {
+		t.Fatalf("restore state: %v", err)
+	}
+	if restored.currentTerm != 4 || restored.voteFor != 1 || restored.role != Follower {
+		t.Fatalf("restored term=%d voteFor=%d role=%v, want 4, 1, Follower",
+			restored.currentTerm, restored.voteFor, restored.role)
+	}
+	if !slices.Equal(restored.log, n.log) {
+		t.Fatalf("restored log=%+v, want %+v", restored.log, n.log)
+	}
+
+	reply := restored.RequestVote(RequestVoteArgs{
+		Term:         4,
+		CandidateID:  2,
+		LastLogIndex: 1,
+		LastLogTerm:  3,
+	})
+	if reply.Term != 4 || reply.VoteGranted {
+		t.Fatalf("reply=%+v, want a rejection in term 4", reply)
+	}
+}
+
+func TestRestoreNodeRejectsInvalidLog(t *testing.T) {
+	for _, data := range []string{
+		`{"CurrentTerm":4,"VoteFor":1,"Log":[]}`,
+		`{"CurrentTerm":4,"VoteFor":1,"Log":[{"Term":3,"Command":"a"}]}`,
+	} {
+		if _, err := RestoreNode(1, []byte(data)); err == nil {
+			t.Errorf("RestoreNode accepted a log without a sentinel: %s", data)
+		}
+	}
+}
+
+func TestRequestVotePersistsStateBeforeReply(t *testing.T) {
+	p := &Persister{}
+	n, err := NewNodeWithPersister(0, p)
+	if err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	n.currentTerm = 2
+	n.log = append(n.log, LogEntry{Term: 2, Command: "a"})
+
+	reply := n.RequestVote(RequestVoteArgs{
+		Term:         3,
+		CandidateID:  1,
+		LastLogIndex: 1,
+		LastLogTerm:  2,
+	})
+	if !reply.VoteGranted {
+		t.Fatalf("first vote was rejected: %+v", reply)
+	}
+
+	restarted, err := NewNodeWithPersister(0, p)
+	if err != nil {
+		t.Fatalf("restart after voting: %v", err)
+	}
+	if restarted.currentTerm != 3 || restarted.voteFor != 1 {
+		t.Fatalf("restored term=%d voteFor=%d, want 3 and 1",
+			restarted.currentTerm, restarted.voteFor)
+	}
+
+	reply = restarted.RequestVote(RequestVoteArgs{Term: 4, CandidateID: 2})
+	if reply.VoteGranted || reply.Term != 4 {
+		t.Fatalf("stale log should be rejected in term 4: %+v", reply)
+	}
+
+	restarted, err = NewNodeWithPersister(0, p)
+	if err != nil {
+		t.Fatalf("restart after observing a higher term: %v", err)
+	}
+	if restarted.currentTerm != 4 || restarted.voteFor != -1 {
+		t.Fatalf("restored term=%d voteFor=%d, want 4 and -1",
+			restarted.currentTerm, restarted.voteFor)
+	}
+}
+
+func TestElectionAndReplicatedLogSurviveRestart(t *testing.T) {
+	leaderStore := &Persister{}
+	followerStore := &Persister{}
+	leader, err := NewNodeWithPersister(0, leaderStore)
+	if err != nil {
+		t.Fatalf("create leader: %v", err)
+	}
+	follower, err := NewNodeWithPersister(1, followerStore)
+	if err != nil {
+		t.Fatalf("create follower: %v", err)
+	}
+	peers := []*Node{leader, follower}
+	leader.StartElection(peers)
+
+	restarted, err := NewNodeWithPersister(0, leaderStore)
+	if err != nil {
+		t.Fatalf("restart after election: %v", err)
+	}
+	if restarted.currentTerm != 1 || restarted.voteFor != 0 {
+		t.Fatalf("restored term=%d voteFor=%d, want 1 and 0",
+			restarted.currentTerm, restarted.voteFor)
+	}
+
+	if index, accepted := leader.Propose("a"); index != 1 || !accepted {
+		t.Fatalf("proposal: index=%d accepted=%v, want 1 and true", index, accepted)
+	}
+	restarted, err = NewNodeWithPersister(0, leaderStore)
+	if err != nil {
+		t.Fatalf("restart after proposal: %v", err)
+	}
+
+	want := []LogEntry{{}, {Term: 1, Command: "a"}}
+	if !slices.Equal(restarted.log, want) {
+		t.Fatalf("restored leader log=%+v, want %+v", restarted.log, want)
+	}
+
+	leader.Tick(0, peers)
+	restarted, err = NewNodeWithPersister(1, followerStore)
+	if err != nil {
+		t.Fatalf("restart after receiving entries: %v", err)
+	}
+	if !slices.Equal(restarted.log, want) {
+		t.Fatalf("restored follower log=%+v, want %+v", restarted.log, want)
+	}
+}
+
+func TestAppendEntriesPersistsHigherTermOnRejection(t *testing.T) {
+	p := &Persister{}
+	n, err := NewNodeWithPersister(0, p)
+	if err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	if reply := n.RequestVote(RequestVoteArgs{Term: 2, CandidateID: 1}); !reply.VoteGranted {
+		t.Fatalf("initial vote was rejected: %+v", reply)
+	}
+
+	reply := n.AppendEntries(AppendEntriesArgs{
+		Term:         3,
+		PrevLogIndex: 1,
+		PrevLogTerm:  2,
+	})
+	if reply.Success || reply.Term != 3 {
+		t.Fatalf("reply=%+v, want rejection in term 3", reply)
+	}
+
+	restarted, err := NewNodeWithPersister(0, p)
+	if err != nil {
+		t.Fatalf("restart after rejecting append: %v", err)
+	}
+	if restarted.currentTerm != 3 || restarted.voteFor != -1 {
+		t.Fatalf("restored term=%d voteFor=%d, want 3 and -1",
+			restarted.currentTerm, restarted.voteFor)
+	}
+}
