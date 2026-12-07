@@ -397,3 +397,145 @@ func TestRequestVoteChecksLogFreshness(t *testing.T) {
 		})
 	}
 }
+
+func TestLeaderReplicatesProposedCommand(t *testing.T) {
+	leader := NewNode(0)
+	follower := NewNode(1)
+	peers := []*Node{leader, follower}
+	leader.StartElection(peers)
+
+	if _, accepted := follower.Propose("ignored"); accepted || len(follower.log) != 1 {
+		t.Fatalf("follower should reject proposals: accepted=%v log=%+v",
+			accepted, follower.log)
+	}
+
+	index, accepted := leader.Propose("a")
+	if !accepted || index != 1 {
+		t.Fatalf("proposal: index=%d accepted=%v, want 1 and true", index, accepted)
+	}
+
+	leader.Tick(0, peers)
+
+	want := []LogEntry{{}, {Term: 1, Command: "a"}}
+	if !slices.Equal(leader.log, want) || !slices.Equal(follower.log, want) {
+		t.Fatalf("leader log=%+v follower log=%+v, want %+v",
+			leader.log, follower.log, want)
+	}
+}
+
+func TestLeaderBacktracksForLaggingFollower(t *testing.T) {
+	leader := NewNode(0)
+	voter := NewNode(1)
+	lagging := NewNode(2)
+	peers := []*Node{leader, voter, lagging}
+
+	prefix := []LogEntry{{}, {Term: 1, Command: "a"}, {Term: 2, Command: "b"}}
+	leader.log = slices.Clone(prefix)
+	voter.log = slices.Clone(prefix)
+	leader.currentTerm = 2
+	voter.currentTerm = 2
+
+	leader.StartElection(peers)
+	if index, accepted := leader.Propose("c"); !accepted || index != 3 {
+		t.Fatalf("proposal: index=%d accepted=%v, want 3 and true", index, accepted)
+	}
+
+	leader.Tick(0, peers)
+	if got := leader.nextIndex[lagging.id]; got != 2 {
+		t.Fatalf("nextIndex after first rejection = %d, want 2", got)
+	}
+
+	leader.Tick(100*time.Millisecond, peers)
+	if got := leader.nextIndex[lagging.id]; got != 1 {
+		t.Fatalf("nextIndex after second rejection = %d, want 1", got)
+	}
+
+	leader.Tick(100*time.Millisecond, peers)
+	want := append(prefix, LogEntry{Term: 3, Command: "c"})
+	if !slices.Equal(lagging.log, want) || leader.nextIndex[lagging.id] != 4 {
+		t.Fatalf("lagging log=%+v nextIndex=%d, want log=%+v nextIndex=4",
+			lagging.log, leader.nextIndex[lagging.id], want)
+	}
+}
+
+func TestLeaderCommitsOnlyWithMajority(t *testing.T) {
+	leader := NewNode(0)
+	follower := NewNode(1)
+	other := NewNode(2)
+	peers := []*Node{leader, follower, other}
+	leader.StartElection(peers)
+
+	follower.isolated = true
+	other.isolated = true
+	index, accepted := leader.Propose("a")
+	if !accepted || index != 1 {
+		t.Fatalf("proposal: index=%d accepted=%v, want 1 and true", index, accepted)
+	}
+
+	leader.Tick(0, peers)
+	if leader.commitIndex != 0 {
+		t.Fatalf("commitIndex without a majority = %d, want 0", leader.commitIndex)
+	}
+
+	follower.isolated = false
+	leader.Tick(100*time.Millisecond, peers)
+	if leader.commitIndex != 1 {
+		t.Fatalf("commitIndex after majority confirmation = %d, want 1", leader.commitIndex)
+	}
+}
+
+func TestLeaderCommitsPriorEntriesThroughCurrentTermEntry(t *testing.T) {
+	leader := NewNode(0)
+	follower := NewNode(1)
+	peers := []*Node{leader, follower}
+
+	for _, peer := range peers {
+		peer.currentTerm = 1
+		peer.log = []LogEntry{{}, {Term: 1, Command: "old"}}
+	}
+
+	leader.StartElection(peers)
+	leader.Tick(0, peers)
+	if leader.matchIndex[follower.id] != 1 || leader.commitIndex != 0 {
+		t.Fatalf("after confirming the prior-term entry: matchIndex=%d commitIndex=%d, want 1 and 0",
+			leader.matchIndex[follower.id], leader.commitIndex)
+	}
+
+	index, accepted := leader.Propose("new")
+	if !accepted || index != 2 {
+		t.Fatalf("proposal: index=%d accepted=%v, want 2 and true", index, accepted)
+	}
+
+	leader.Tick(100*time.Millisecond, peers)
+	if leader.commitIndex != 2 {
+		t.Fatalf("commitIndex after confirming a current-term entry = %d, want 2",
+			leader.commitIndex)
+	}
+}
+
+func TestSingleNodeLeaderCommitsOnProposal(t *testing.T) {
+	n := NewNode(0)
+	n.StartElection([]*Node{n})
+
+	index, accepted := n.Propose("a")
+	if !accepted || index != 1 || n.commitIndex != 1 {
+		t.Fatalf("proposal: index=%d accepted=%v commitIndex=%d, want 1, true, 1",
+			index, accepted, n.commitIndex)
+	}
+}
+
+func TestBecomeLeaderInitializesMatchIndex(t *testing.T) {
+	leader := NewNode(0)
+	follower := NewNode(1)
+	leader.currentTerm = 1
+	leader.log = append(leader.log, LogEntry{Term: 1, Command: "old"})
+
+	leader.StartElection([]*Node{leader, follower})
+
+	if got := leader.matchIndex[leader.id]; got != 1 {
+		t.Fatalf("leader matchIndex = %d, want 1", got)
+	}
+	if got, ok := leader.matchIndex[follower.id]; !ok || got != 0 {
+		t.Fatalf("follower matchIndex = %d, present=%v, want 0 and true", got, ok)
+	}
+}

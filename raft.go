@@ -1,7 +1,9 @@
 package main
 
 import (
+	"maps"
 	"math/rand/v2"
+	"slices"
 	"time"
 )
 
@@ -20,8 +22,13 @@ type Node struct {
 	voteFor            int
 	electionRemaining  time.Duration
 	heartbeatRemaining time.Duration
-	isolated           bool
-	log                []LogEntry
+
+	commitIndex int
+	nextIndex   map[int]int
+	matchIndex  map[int]int
+
+	isolated bool
+	log      []LogEntry
 }
 
 func NewNode(id int) *Node {
@@ -29,6 +36,8 @@ func NewNode(id int) *Node {
 		id:                id,
 		voteFor:           -1,
 		electionRemaining: randomElectionTimeout(),
+		nextIndex:         make(map[int]int),
+		matchIndex:        map[int]int{id: 0},
 		log:               []LogEntry{{Term: 0, Command: ""}},
 	}
 }
@@ -55,7 +64,8 @@ func (n *Node) RequestVote(args RequestVoteArgs) RequestVoteReply {
 		voteGranted = true
 	}
 	logLen := len(n.log)
-	if n.log[logLen-1].Term > args.LastLogTerm || ((n.log[logLen-1].Term == args.LastLogTerm) && logLen-1 > args.LastLogIndex) {
+	if n.log[logLen-1].Term > args.LastLogTerm ||
+		((n.log[logLen-1].Term == args.LastLogTerm) && logLen-1 > args.LastLogIndex) {
 		voteGranted = false
 	}
 	if voteGranted {
@@ -78,7 +88,7 @@ func (n *Node) StartElection(peers []*Node) {
 
 	ballot := 1
 	if len(peers)/2+1 <= ballot {
-		n.becomeLeader()
+		n.becomeLeader(peers)
 		return
 	}
 
@@ -106,15 +116,36 @@ func (n *Node) StartElection(peers []*Node) {
 			ballot++
 		}
 		if len(peers)/2+1 <= ballot {
-			n.becomeLeader()
+			n.becomeLeader(peers)
 			return
 		}
 	}
 }
 
-func (n *Node) becomeLeader() {
+func (n *Node) becomeLeader(peers []*Node) {
 	n.role = Leader
 	n.heartbeatRemaining = 0
+	for i := range n.nextIndex {
+		n.nextIndex[i] = len(n.log)
+	}
+	for i := range n.matchIndex {
+		n.matchIndex[i] = 0
+	}
+	for _, p := range peers {
+		n.nextIndex[p.id] = len(n.log)
+		n.matchIndex[p.id] = 0
+	}
+	n.matchIndex[n.id] = len(n.log) - 1
+}
+
+func (n *Node) Propose(command string) (index int, accepted bool) {
+	if n.role == Leader {
+		n.log = append(n.log, LogEntry{Term: n.currentTerm, Command: command})
+		n.matchIndex[n.id] = len(n.log) - 1
+		n.advanceCommit()
+		return len(n.log) - 1, true
+	}
+	return 0, false
 }
 
 func (n *Node) Tick(elapsed time.Duration, peers []*Node) {
@@ -128,8 +159,12 @@ func (n *Node) Tick(elapsed time.Duration, peers []*Node) {
 				if peer.id == n.id || peer.isolated {
 					continue
 				}
+				next := n.nextIndex[peer.id]
 				response := peer.AppendEntries(AppendEntriesArgs{
-					Term: n.currentTerm,
+					Term:         n.currentTerm,
+					PrevLogIndex: next - 1,
+					PrevLogTerm:  n.log[next-1].Term,
+					Entries:      n.log[next:],
 				})
 				if response.Term > n.currentTerm {
 					n.role = Follower
@@ -137,12 +172,38 @@ func (n *Node) Tick(elapsed time.Duration, peers []*Node) {
 					n.voteFor = -1
 					break
 				}
+				if response.Success {
+					n.nextIndex[peer.id] = len(n.log)
+					n.matchIndex[peer.id] = len(n.log) - 1
+					n.advanceCommit()
+				} else {
+					if next > 1 {
+						n.nextIndex[peer.id] = next - 1
+					}
+				}
 			}
 		}
 		return
 	}
 	if n.electionRemaining -= elapsed; n.electionRemaining <= 0 {
 		n.StartElection(peers)
+	}
+}
+
+func (n *Node) advanceCommit() {
+	matchSlice := slices.Collect(maps.Values(n.matchIndex))
+	slices.Sort(matchSlice)
+	quorum := len(matchSlice)/2 + 1
+	quorumValue := matchSlice[len(matchSlice)-quorum]
+
+	for i, log := range slices.Backward(n.log) {
+		if i <= n.commitIndex || log.Term < n.currentTerm {
+			break
+		}
+		if quorumValue >= i {
+			n.commitIndex = i
+			break
+		}
 	}
 }
 
