@@ -608,3 +608,60 @@ func TestFollowerCommitsOnlyThroughMatchedEntries(t *testing.T) {
 			n.commitIndex, n.lastApplied, n.applied, want)
 	}
 }
+
+func TestFailoverOverwritesUncommittedLog(t *testing.T) {
+	oldLeader := NewNode(0)
+	newLeader := NewNode(1)
+	peer := NewNode(2)
+	peers := []*Node{oldLeader, newLeader, peer}
+
+	oldLeader.StartElection(peers)
+	if index, accepted := oldLeader.Propose("a"); index != 1 || !accepted {
+		t.Fatalf("first proposal: index=%d accepted=%v, want 1 and true", index, accepted)
+	}
+	oldLeader.Tick(0, peers)
+	oldLeader.Tick(100*time.Millisecond, peers)
+
+	for _, n := range peers {
+		if !slices.Equal(n.applied, []string{"a"}) {
+			t.Fatalf("node %d before isolation: applied=%v, want [a]", n.id, n.applied)
+		}
+	}
+
+	oldLeader.isolated = true
+	if index, accepted := oldLeader.Propose("isolated"); index != 2 || !accepted {
+		t.Fatalf("isolated proposal: index=%d accepted=%v, want 2 and true", index, accepted)
+	}
+	oldLeader.Tick(100*time.Millisecond, peers)
+	if oldLeader.commitIndex != 1 || !slices.Equal(oldLeader.applied, []string{"a"}) {
+		t.Fatalf("isolated leader: commit=%d applied=%v, want 1 and [a]",
+			oldLeader.commitIndex, oldLeader.applied)
+	}
+
+	newLeader.Tick(newLeader.electionRemaining, peers)
+	if newLeader.role != Leader || newLeader.currentTerm != 2 {
+		t.Fatalf("node %d: role=%v term=%d, want Leader in term 2",
+			newLeader.id, newLeader.role, newLeader.currentTerm)
+	}
+	if index, accepted := newLeader.Propose("b"); index != 2 || !accepted {
+		t.Fatalf("new leader proposal: index=%d accepted=%v, want 2 and true", index, accepted)
+	}
+	newLeader.Tick(0, peers)
+
+	oldLeader.isolated = false
+	newLeader.Tick(100*time.Millisecond, peers)
+
+	wantLog := []LogEntry{{}, {Term: 1, Command: "a"}, {Term: 2, Command: "b"}}
+	wantApplied := []string{"a", "b"}
+	for _, n := range peers {
+		if !slices.Equal(n.log, wantLog) || !slices.Equal(n.applied, wantApplied) ||
+			n.commitIndex != 2 || n.lastApplied != 2 {
+			t.Fatalf("node %d: log=%+v applied=%v commit=%d lastApplied=%d",
+				n.id, n.log, n.applied, n.commitIndex, n.lastApplied)
+		}
+	}
+	if oldLeader.role != Follower || oldLeader.currentTerm != 2 {
+		t.Fatalf("reconnected node: role=%v term=%d, want Follower in term 2",
+			oldLeader.role, oldLeader.currentTerm)
+	}
+}
