@@ -2,8 +2,12 @@ package main
 
 import (
 	"encoding/json/v2"
+	"errors"
 	"fmt"
+	"time"
 )
+
+var ErrKVTimeout = errors.New("propose: timeout")
 
 type KVState struct {
 	kv map[string]string
@@ -76,6 +80,9 @@ func (p *KVReplica) ApplyCommitted() error {
 		if err != nil {
 			return err
 		}
+		if _, ok := p.results[c.ID]; ok {
+			continue
+		}
 		result, err := p.state.Apply(c)
 		if err != nil {
 			return err
@@ -95,4 +102,42 @@ func (p *KVReplica) Result(id KVRequestID) (KVResult, bool) {
 type KVRequestID struct {
 	ClientID int
 	Sequence int
+}
+
+func CallKV(replicas []*KVReplica, cmd KVCommand, maxAttempts int) (KVResult, error) {
+	if cmd.ID == (KVRequestID{}) {
+		return KVResult{}, errors.New("empty cmd id")
+	}
+	if len(replicas) == 0 {
+		return KVResult{}, errors.New("empty replicas")
+	}
+	nodes := make([]*Node, len(replicas))
+	for i, r := range replicas {
+		nodes[i] = r.node
+	}
+	for attempt := range maxAttempts {
+		rep := replicas[attempt%len(replicas)]
+		node := nodes[attempt%len(nodes)]
+		if !node.isolated {
+			_, _, err := rep.Propose(cmd)
+			if err != nil {
+				return KVResult{}, err
+			}
+		}
+		for _, n := range nodes {
+			n.Tick(100*time.Millisecond, nodes)
+		}
+		for _, re := range replicas {
+			if re.node.isolated {
+				continue
+			}
+			if err := re.ApplyCommitted(); err != nil {
+				return KVResult{}, err
+			}
+			if result, ok := re.Result(cmd.ID); ok {
+				return result, nil
+			}
+		}
+	}
+	return KVResult{}, ErrKVTimeout
 }
