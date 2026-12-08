@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestFilePersisterReadsMissingFile(t *testing.T) {
@@ -33,42 +34,186 @@ func TestFilePersisterReadsLatestStateAfterReopen(t *testing.T) {
 }
 
 func TestRaftRestoresSnapshotAndLogFromFile(t *testing.T) {
-    path := filepath.Join(t.TempDir(), "state")
-    node, err := NewNodeWithPersister(0, NewFilePersister(path))
-    if err != nil {
-        t.Fatalf("create node: %v", err)
-    }
-    node.StartElection([]*Node{node})
+	path := filepath.Join(t.TempDir(), "state")
+	node, err := NewNodeWithPersister(0, NewFilePersister(path))
+	if err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	node.StartElection([]*Node{node})
 
-    for _, command := range []string{"a", "b"} {
-        if _, accepted := node.Propose(command); !accepted {
-            t.Fatalf("leader rejected %q", command)
-        }
-    }
-    if !node.Snapshot(1) {
-        t.Fatal("snapshot rejected applied index 1")
-    }
+	for _, command := range []string{"a", "b"} {
+		if _, accepted := node.Propose(command); !accepted {
+			t.Fatalf("leader rejected %q", command)
+		}
+	}
+	if !node.Snapshot(1) {
+		t.Fatal("snapshot rejected applied index 1")
+	}
 
-    restored, err := NewNodeWithPersister(0, NewFilePersister(path))
-    if err != nil {
-        t.Fatalf("restore node: %v", err)
-    }
-    if restored.currentTerm != 1 || restored.voteFor != 0 {
-        t.Fatalf("restored term=%d voteFor=%d, want 1 and 0",
-            restored.currentTerm, restored.voteFor)
-    }
-    if restored.logBase != 1 || len(restored.applied) != 1 || restored.applied[0] != "a" {
-        t.Fatalf("restored logBase=%d applied=%v, want 1 and [a]",
-            restored.logBase, restored.applied)
-    }
-    if len(restored.log) != 2 || restored.log[1].Command != "b" {
-        t.Fatalf("restored log=%+v, want boundary entry followed by b", restored.log)
-    }
+	restored, err := NewNodeWithPersister(0, NewFilePersister(path))
+	if err != nil {
+		t.Fatalf("restore node: %v", err)
+	}
+	if restored.currentTerm != 1 || restored.voteFor != 0 {
+		t.Fatalf("restored term=%d voteFor=%d, want 1 and 0",
+			restored.currentTerm, restored.voteFor)
+	}
+	if restored.logBase != 1 || len(restored.applied) != 1 || restored.applied[0] != "a" {
+		t.Fatalf("restored logBase=%d applied=%v, want 1 and [a]",
+			restored.logBase, restored.applied)
+	}
+	if len(restored.log) != 2 || restored.log[1].Command != "b" {
+		t.Fatalf("restored log=%+v, want boundary entry followed by b", restored.log)
+	}
 }
 
 func TestNewNodeWithPersisterReturnsReadError(t *testing.T) {
-    store := NewFilePersister(t.TempDir())
-    if _, err := NewNodeWithPersister(0, store); err == nil {
-        t.Fatal("opening a directory as a state file should return an error")
-    }
+	store := NewFilePersister(t.TempDir())
+	if _, err := NewNodeWithPersister(0, store); err == nil {
+		t.Fatal("opening a directory as a state file should return an error")
+	}
+}
+
+func TestKVSnapshotRestoresStateAndCachedResults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state")
+	node, err := NewNodeWithPersister(0, NewFilePersister(path))
+	if err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	node.StartElection([]*Node{node})
+	replica := NewKVReplica(node)
+	replicas := []*KVReplica{replica}
+
+	firstPut := KVCommand{ID: KVRequestID{1, 1}, Kind: "put", Key: "color", Value: "blue"}
+	firstGet := KVCommand{ID: KVRequestID{1, 2}, Kind: "get", Key: "color"}
+	secondPut := KVCommand{ID: KVRequestID{1, 3}, Kind: "put", Key: "color", Value: "green"}
+	for _, cmd := range []KVCommand{firstPut, firstGet, secondPut} {
+		if _, err := CallKV(replicas, cmd, 1); err != nil {
+			t.Fatalf("call %+v: %v", cmd, err)
+		}
+	}
+
+	pending := KVCommand{ID: KVRequestID{1, 4}, Kind: "put", Key: "shape", Value: "circle"}
+	if _, accepted, err := replica.Propose(pending); err != nil || !accepted {
+		t.Fatalf("propose fourth command: accepted=%v err=%v", accepted, err)
+	}
+	if !replica.Snapshot() || node.logBase != 3 {
+		t.Fatalf("snapshot boundary=%d, want 3", node.logBase)
+	}
+
+	restarted, err := NewNodeWithPersister(0, NewFilePersister(path))
+	if err != nil {
+		t.Fatalf("restart node: %v", err)
+	}
+	restored := NewKVReplica(restarted)
+	if err := restored.ApplyCommitted(); err != nil {
+		t.Fatalf("replay snapshot: %v", err)
+	}
+	if got, ready := restored.Result(firstGet.ID); !ready || !got.Found || got.Value != "blue" {
+		t.Fatalf("restored read: result=%+v ready=%v, want blue", got, ready)
+	}
+
+	restarted.StartElection([]*Node{restarted})
+	replicas = []*KVReplica{restored}
+	if _, err := CallKV(replicas, firstPut, 1); err != nil {
+		t.Fatalf("retry first put: %v", err)
+	}
+	read := KVCommand{ID: KVRequestID{1, 5}, Kind: "get", Key: "color"}
+	if got, err := CallKV(replicas, read, 1); err != nil || !got.Found || got.Value != "green" {
+		t.Fatalf("read after retry: result=%+v err=%v, want green", got, err)
+	}
+}
+
+func TestKVRestoresSnapshotDataFromFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state")
+	node, err := NewNodeWithPersister(0, NewFilePersister(path))
+	if err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	node.StartElection([]*Node{node})
+	replica := NewKVReplica(node)
+	id := KVRequestID{ClientID: 1, Sequence: 1}
+
+	cmd := KVCommand{ID: id, Kind: "put", Key: "color", Value: "green"}
+	if _, err := CallKV([]*KVReplica{replica}, cmd, 1); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	if !replica.Snapshot() {
+		t.Fatal("snapshot rejected the applied command")
+	}
+
+	restarted, err := NewNodeWithPersister(0, NewFilePersister(path))
+	if err != nil {
+		t.Fatalf("restart node: %v", err)
+	}
+	if len(restarted.snapshotData) == 0 {
+		t.Fatal("persisted KV snapshot data is missing")
+	}
+	if len(restarted.applied) > 0 {
+		restarted.applied[0] = "invalid command JSON"
+	}
+
+	restored := NewKVReplica(restarted)
+	if err := restored.ApplyCommitted(); err != nil {
+		t.Fatalf("apply after restart: %v", err)
+	}
+	if restored.appliedCount != 1 || restored.state.kv["color"] != "green" {
+		t.Fatalf("restored index=%d values=%v, want index 1 and color green",
+			restored.appliedCount, restored.state.kv)
+	}
+	if _, ready := restored.Result(id); !ready {
+		t.Fatal("restored snapshot lost the put result")
+	}
+}
+
+func TestLaggingKVFollowerRestoresStateSnapshot(t *testing.T) {
+	leader, voter := NewNode(0), NewNode(1)
+	path := filepath.Join(t.TempDir(), "follower-state")
+	follower, err := NewNodeWithPersister(2, NewFilePersister(path))
+	if err != nil {
+		t.Fatalf("create follower: %v", err)
+	}
+	peers := []*Node{leader, voter, follower}
+	leader.StartElection(peers)
+	follower.isolated = true
+
+	replica := NewKVReplica(leader)
+	id := KVRequestID{ClientID: 1, Sequence: 1}
+	cmd := KVCommand{ID: id, Kind: "put", Key: "color", Value: "green"}
+	if _, accepted, err := replica.Propose(cmd); err != nil || !accepted {
+		t.Fatalf("propose: accepted=%v err=%v", accepted, err)
+	}
+	leader.Tick(0, peers)
+	if err := replica.ApplyCommitted(); err != nil {
+		t.Fatalf("apply on leader: %v", err)
+	}
+	if !replica.Snapshot() {
+		t.Fatal("leader could not take a snapshot")
+	}
+
+	follower.isolated = false
+	leader.Tick(100*time.Millisecond, peers)
+	if follower.logBase != 1 || len(follower.snapshotData) == 0 {
+		t.Fatalf("follower boundary=%d snapshot bytes=%d, want boundary 1 and KV data",
+			follower.logBase, len(follower.snapshotData))
+	}
+
+	restarted, err := NewNodeWithPersister(2, NewFilePersister(path))
+	if err != nil {
+		t.Fatalf("restart follower: %v", err)
+	}
+	if len(restarted.applied) > 0 {
+		restarted.applied[0] = "invalid command JSON"
+	}
+
+	restored := NewKVReplica(restarted)
+	if err := restored.ApplyCommitted(); err != nil {
+		t.Fatalf("restore follower KV state: %v", err)
+	}
+	if got := restored.state.kv["color"]; got != "green" {
+		t.Fatalf("restored color=%q, want green", got)
+	}
+	if _, ready := restored.Result(id); !ready {
+		t.Fatal("restored snapshot lost the put result")
+	}
 }

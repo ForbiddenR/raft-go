@@ -29,9 +29,10 @@ type Node struct {
 	nextIndex   map[int]int
 	matchIndex  map[int]int
 
-	lastApplied int
-	applied     []string
-	snapshot    []string
+	lastApplied  int
+	applied      []string
+	snapshot     []string
+	snapshotData []byte
 
 	p RaftStore
 
@@ -204,6 +205,7 @@ func (n *Node) Tick(elapsed time.Duration, peers []*Node) {
 						LastIncludedIndex: n.logBase,
 						LastIncludedTerm:  n.log[0].Term,
 						Snapshot:          n.snapshot,
+						SnapshotData:      n.snapshotData,
 					})
 					if reply.Term > n.currentTerm {
 						n.currentTerm = reply.Term
@@ -349,30 +351,37 @@ func (n *Node) AppendEntries(args AppendEntriesArgs) AppendEntriesReply {
 }
 
 type PersistentState struct {
-	CurrentTerm int
-	VoteFor     int
-	LogBase     int
-	Snapshot    []string
-	Log         []LogEntry
+	CurrentTerm  int
+	VoteFor      int
+	LogBase      int
+	Snapshot     []string
+	SnapshotData []byte
+	Log          []LogEntry
 }
 
 func (n *Node) EncodeState() ([]byte, error) {
 	return json.Marshal(&PersistentState{
-		CurrentTerm: n.currentTerm,
-		VoteFor:     n.voteFor,
-		LogBase:     n.logBase,
-		Snapshot:    n.snapshot,
-		Log:         n.log,
+		CurrentTerm:  n.currentTerm,
+		VoteFor:      n.voteFor,
+		LogBase:      n.logBase,
+		Snapshot:     n.snapshot,
+		SnapshotData: n.snapshotData,
+		Log:          n.log,
 	})
 }
 
 func (n *Node) Snapshot(index int) bool {
+	return n.compact(index, nil)
+}
+
+func (n *Node) compact(index int, data []byte) bool {
 	if n.logBase < index && index <= n.lastApplied {
 		actualIndex := n.logOffset(index)
 		n.logBase = index
 		newEntries := []LogEntry{{Term: n.log[actualIndex].Term}}
 		n.log = append(newEntries, slices.Clone(n.log[actualIndex+1:])...)
 		n.snapshot = slices.Clone(n.applied[:index])
+		n.snapshotData = slices.Clone(data)
 		n.persist()
 		return true
 	}
@@ -387,7 +396,10 @@ func (n *Node) persist() {
 	if err != nil {
 		panic(err)
 	}
-	n.p.Save(state)
+	err = n.p.Save(state)
+	if err != nil {
+		panic(err)
+	}
 }
 
 func (n *Node) lastLogIndex() int {
@@ -420,6 +432,7 @@ func RestoreNode(id int, data []byte) (*Node, error) {
 	node.commitIndex = state.LogBase
 	node.applied = state.Snapshot
 	node.snapshot = slices.Clone(node.applied)
+	node.snapshotData = state.SnapshotData
 	node.lastApplied = state.LogBase
 	return node, nil
 }
@@ -442,6 +455,7 @@ type InstallSnapshotArgs struct {
 	LastIncludedIndex int
 	LastIncludedTerm  int
 	Snapshot          []string
+	SnapshotData      []byte
 }
 
 type InstallSnapshotReply struct {
@@ -482,6 +496,7 @@ func (n *Node) InstallSnapshot(args InstallSnapshotArgs) InstallSnapshotReply {
 	n.commitIndex = args.LastIncludedIndex
 	n.lastApplied = args.LastIncludedIndex
 	n.applied = slices.Clone(args.Snapshot)
+	n.snapshotData = slices.Clone(args.SnapshotData)
 	n.persist()
 	return InstallSnapshotReply{Term: n.currentTerm, Success: true}
 }

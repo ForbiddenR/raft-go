@@ -233,3 +233,102 @@ func TestCallKVTimesOutWithoutQuorum(t *testing.T) {
 			peers[0].lastLogIndex(), peers[0].commitIndex)
 	}
 }
+
+func TestKVSnapshotRoundTrip(t *testing.T) {
+	node := NewNode(0)
+	node.StartElection([]*Node{node})
+	replica := NewKVReplica(node)
+
+	readID := KVRequestID{ClientID: 1, Sequence: 2}
+	commands := []KVCommand{
+		{ID: KVRequestID{1, 1}, Kind: "put", Key: "color", Value: "blue"},
+		{ID: readID, Kind: "get", Key: "color"},
+		{ID: KVRequestID{1, 3}, Kind: "put", Key: "color", Value: "green"},
+	}
+	for _, cmd := range commands {
+		if _, err := CallKV([]*KVReplica{replica}, cmd, 1); err != nil {
+			t.Fatalf("apply command %+v: %v", cmd, err)
+		}
+	}
+
+	data, err := replica.encodeSnapshot()
+	if err != nil {
+		t.Fatalf("encode snapshot: %v", err)
+	}
+	snapshot, err := decodeKVSnapshot(data)
+	if err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+
+	if snapshot.AppliedCount != 3 || snapshot.Values["color"] != "green" {
+		t.Fatalf("snapshot index=%d values=%v, want index 3 and color green",
+			snapshot.AppliedCount, snapshot.Values)
+	}
+	results := make(map[KVRequestID]KVResult)
+	for _, entry := range snapshot.Results {
+		results[entry.ID] = entry.Result
+	}
+	if got := results[readID]; !got.Found || got.Value != "blue" {
+		t.Fatalf("cached read=%+v, want blue", got)
+	}
+	if _, ok := results[commands[0].ID]; !ok {
+		t.Fatal("snapshot lost the first put result")
+	}
+}
+
+func TestKVSnapshotRejectsInvalidJSON(t *testing.T) {
+	if _, err := decodeKVSnapshot([]byte("{")); err == nil {
+		t.Fatal("decoding malformed JSON should return an error")
+	}
+}
+
+func TestKVRestoreSnapshotAppliesRemainingCommands(t *testing.T) {
+	node := NewNode(0)
+	node.StartElection([]*Node{node})
+	replica := NewKVReplica(node)
+
+	readID := KVRequestID{ClientID: 1, Sequence: 2}
+	commands := []KVCommand{
+		{ID: KVRequestID{1, 1}, Kind: "put", Key: "color", Value: "blue"},
+		{ID: readID, Kind: "get", Key: "color"},
+	}
+	for _, cmd := range commands {
+		if _, err := CallKV([]*KVReplica{replica}, cmd, 1); err != nil {
+			t.Fatalf("apply command %+v: %v", cmd, err)
+		}
+	}
+	data, err := replica.encodeSnapshot()
+	if err != nil {
+		t.Fatalf("encode snapshot: %v", err)
+	}
+
+	later := KVCommand{ID: KVRequestID{1, 3}, Kind: "put", Key: "color", Value: "green"}
+	if _, accepted, err := replica.Propose(later); err != nil || !accepted {
+		t.Fatalf("propose later write: accepted=%v err=%v", accepted, err)
+	}
+
+	restored := NewKVReplica(node)
+	if err := restored.restoreSnapshot(data, 3); err == nil {
+		t.Fatal("restoring an index 2 snapshot at index 3 should return an error")
+	}
+	if err := restored.restoreSnapshot(data, 2); err != nil {
+		t.Fatalf("restore snapshot: %v", err)
+	}
+	if restored.appliedCount != 2 || restored.state.kv["color"] != "blue" {
+		t.Fatalf("restored index=%d state=%v, want index 2 and color blue",
+			restored.appliedCount, restored.state.kv)
+	}
+	if err := restored.ApplyCommitted(); err != nil {
+		t.Fatalf("apply remaining commands: %v", err)
+	}
+	if restored.appliedCount != 3 || restored.state.kv["color"] != "green" {
+		t.Fatalf("final index=%d state=%v, want index 3 and color green",
+			restored.appliedCount, restored.state.kv)
+	}
+	if got, ready := restored.Result(readID); !ready || !got.Found || got.Value != "blue" {
+		t.Fatalf("cached read: result=%+v ready=%v, want blue", got, ready)
+	}
+	if err := restored.restoreSnapshot(data, 2); err == nil {
+		t.Fatal("restoring an older snapshot should return an error")
+	}
+}

@@ -74,6 +74,11 @@ func (p *KVReplica) Propose(cmd KVCommand) (index int, accepted bool, err error)
 }
 
 func (p *KVReplica) ApplyCommitted() error {
+	if len(p.node.snapshotData) > 0 && p.appliedCount < p.node.logBase {
+		if err := p.restoreSnapshot(p.node.snapshotData, p.node.logBase); err != nil {
+			return err
+		}
+	}
 	for ; p.appliedCount < len(p.node.applied); p.appliedCount++ {
 		var c KVCommand
 		err := json.Unmarshal([]byte(p.node.applied[p.appliedCount]), &c, json.RejectUnknownMembers(true))
@@ -97,6 +102,65 @@ func (p *KVReplica) ApplyCommitted() error {
 func (p *KVReplica) Result(id KVRequestID) (KVResult, bool) {
 	result, ok := p.results[id]
 	return result, ok
+}
+
+func (p *KVReplica) Snapshot() bool {
+	snapshot, err := p.encodeSnapshot()
+	if err != nil {
+		return false
+	}
+	return p.node.compact(p.appliedCount, snapshot)
+}
+
+type kvSnapshot struct {
+	AppliedCount int
+	Values       map[string]string
+	Results      []kvSnapshotResult
+}
+
+type kvSnapshotResult struct {
+	ID     KVRequestID
+	Result KVResult
+}
+
+func (p *KVReplica) restoreSnapshot(data []byte, index int) error {
+	kvSnapshot, err := decodeKVSnapshot(data)
+	if err != nil {
+		return err
+	}
+	if kvSnapshot.AppliedCount != index || p.appliedCount > index {
+		return errors.New("index is out of date")
+	}
+	if kvSnapshot.Results == nil || kvSnapshot.Values == nil {
+		return errors.New("null results or values")
+	}
+	results := make(map[KVRequestID]KVResult, len(kvSnapshot.Results))
+	for _, result := range kvSnapshot.Results {
+		results[result.ID] = result.Result
+	}
+	p.state.kv = kvSnapshot.Values
+	p.results = results
+	p.appliedCount = index
+	return nil
+}
+
+func (p *KVReplica) encodeSnapshot() ([]byte, error) {
+	resultSlice := make([]kvSnapshotResult, 0, len(p.results))
+	for id, result := range p.results {
+		resultSlice = append(resultSlice, kvSnapshotResult{ID: id, Result: result})
+	}
+	snapshot := kvSnapshot{
+		AppliedCount: p.appliedCount,
+		Values:       p.state.kv,
+		Results:      resultSlice,
+	}
+	return json.Marshal(snapshot)
+}
+
+func decodeKVSnapshot(data []byte) (kvSnapshot, error) {
+	var snapshot kvSnapshot
+	err := json.Unmarshal(data, &snapshot)
+	return snapshot, err
 }
 
 type KVRequestID struct {
