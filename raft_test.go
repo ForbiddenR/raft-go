@@ -1034,3 +1034,172 @@ func TestSnapshotCompactsLogAndRestoresAppliedPrefix(t *testing.T) {
 		t.Fatalf("applied after restart=%v, want [a b c d]", restarted.applied)
 	}
 }
+
+func TestSnapshotCanAdvanceAcrossCompactions(t *testing.T) {
+	n := NewNode(0)
+	n.StartElection([]*Node{n})
+	for _, command := range []string{"a", "b", "c", "d"} {
+		if _, accepted := n.Propose(command); !accepted {
+			t.Fatalf("leader rejected %q", command)
+		}
+	}
+
+	if !n.Snapshot(1) || !n.Snapshot(3) {
+		t.Fatal("failed to advance the snapshot to index 3")
+	}
+	if n.lastLogIndex() != 4 {
+		t.Fatalf("last index after the second snapshot = %d, want 4", n.lastLogIndex())
+	}
+	if !n.Snapshot(4) {
+		t.Fatal("snapshot rejected lastApplied")
+	}
+	if n.logBase != 4 || len(n.log) != 1 {
+		t.Fatalf("base=%d log=%+v, want only the boundary entry at index 4", n.logBase, n.log)
+	}
+}
+
+func TestSnapshotSurvivesMultipleRestarts(t *testing.T) {
+	store := &Persister{}
+	n, err := NewNodeWithPersister(0, store)
+	if err != nil {
+		t.Fatalf("create node: %v", err)
+	}
+	n.StartElection([]*Node{n})
+	for _, command := range []string{"a", "b"} {
+		if _, accepted := n.Propose(command); !accepted {
+			t.Fatalf("leader rejected %q", command)
+		}
+	}
+	if !n.Snapshot(1) {
+		t.Fatal("snapshot rejected index 1")
+	}
+
+	first, err := NewNodeWithPersister(0, store)
+	if err != nil {
+		t.Fatalf("first restart: %v", err)
+	}
+	if !slices.Equal(first.snapshot, []string{"a"}) {
+		t.Errorf("restored snapshot=%v, want [a]", first.snapshot)
+	}
+
+	first.StartElection([]*Node{first})
+	second, err := NewNodeWithPersister(0, store)
+	if err != nil {
+		t.Fatalf("second restart after changing term: %v", err)
+	}
+	if second.currentTerm != 2 || second.log[0].Term != 1 ||
+		!slices.Equal(second.applied, []string{"a"}) {
+		t.Fatalf("restored term=%d boundary term=%d applied=%v, want 2, 1, [a]",
+			second.currentTerm, second.log[0].Term, second.applied)
+	}
+}
+
+func TestLaggingFollowerInstallsSnapshotAndCatchesUp(t *testing.T) {
+	leader := NewNode(0)
+	voter := NewNode(1)
+	store := &Persister{}
+	lagging, err := NewNodeWithPersister(2, store)
+	if err != nil {
+		t.Fatalf("create follower: %v", err)
+	}
+	peers := []*Node{leader, voter, lagging}
+	leader.StartElection(peers)
+	lagging.isolated = true
+
+	for _, command := range []string{"a", "b", "c"} {
+		if _, accepted := leader.Propose(command); !accepted {
+			t.Fatalf("leader rejected %q", command)
+		}
+	}
+	leader.Tick(0, peers)
+	if !leader.Snapshot(2) {
+		t.Fatal("leader failed to create a snapshot at index 2")
+	}
+
+	lagging.isolated = false
+	leader.Tick(100*time.Millisecond, peers)
+
+	if lagging.logBase != 2 || !slices.Equal(lagging.applied, []string{"a", "b"}) {
+		t.Fatalf("after snapshot: base=%d applied=%v, want 2 and [a b]",
+			lagging.logBase, lagging.applied)
+	}
+	if leader.matchIndex[lagging.id] != 2 || leader.nextIndex[lagging.id] != 3 {
+		t.Fatalf("after snapshot: matchIndex=%d nextIndex=%d, want 2 and 3",
+			leader.matchIndex[lagging.id], leader.nextIndex[lagging.id])
+	}
+
+	restarted, err := NewNodeWithPersister(2, store)
+	if err != nil {
+		t.Fatalf("restart after installing snapshot: %v", err)
+	}
+	if restarted.logBase != 2 || !slices.Equal(restarted.applied, []string{"a", "b"}) {
+		t.Fatalf("after restart: base=%d applied=%v, want 2 and [a b]",
+			restarted.logBase, restarted.applied)
+	}
+
+	peers[2] = restarted
+	leader.Tick(100*time.Millisecond, peers)
+
+	if restarted.commitIndex != 3 || restarted.lastApplied != 3 ||
+		!slices.Equal(restarted.applied, []string{"a", "b", "c"}) {
+		t.Fatalf("after catch-up: commit=%d lastApplied=%d applied=%v, want 3, 3, [a b c]",
+			restarted.commitIndex, restarted.lastApplied, restarted.applied)
+	}
+}
+
+func TestInstallSnapshotReconcilesLogSuffix(t *testing.T) {
+	tests := []struct {
+		name         string
+		boundaryTerm int
+		wantLog      []LogEntry
+	}{
+		{
+			name:         "keeps suffix when boundary matches",
+			boundaryTerm: 2,
+			wantLog:      []LogEntry{{Term: 2}, {Term: 2, Command: "c"}},
+		},
+		{
+			name:         "drops suffix when boundary conflicts",
+			boundaryTerm: 3,
+			wantLog:      []LogEntry{{Term: 3}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := NewNode(0)
+			n.currentTerm = 2
+			n.log = []LogEntry{
+				{},
+				{Term: 1, Command: "a"},
+				{Term: 2, Command: "b"},
+				{Term: 2, Command: "c"},
+			}
+			n.commitIndex = 1
+			n.applyCommitted()
+
+			reply := n.InstallSnapshot(InstallSnapshotArgs{
+				Term:              3,
+				LastIncludedIndex: 2,
+				LastIncludedTerm:  tt.boundaryTerm,
+				Snapshot:          []string{"a", "b"},
+			})
+			if !reply.Success || !slices.Equal(n.log, tt.wantLog) {
+				t.Fatalf("reply=%+v log=%+v, want success with log %+v",
+					reply, n.log, tt.wantLog)
+			}
+
+			reply = n.InstallSnapshot(InstallSnapshotArgs{
+				Term:              3,
+				LastIncludedIndex: 1,
+				LastIncludedTerm:  1,
+				Snapshot:          []string{"a"},
+			})
+			if !reply.Success || n.logBase != 2 || n.commitIndex != 2 ||
+				n.lastApplied != 2 || !slices.Equal(n.applied, []string{"a", "b"}) {
+				t.Fatalf("obsolete snapshot: reply=%+v base=%d commit=%d lastApplied=%d applied=%v",
+					reply, n.logBase, n.commitIndex, n.lastApplied, n.applied)
+			}
+		})
+	}
+}

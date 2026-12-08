@@ -190,6 +190,23 @@ func (n *Node) Tick(elapsed time.Duration, peers []*Node) {
 				}
 				prevLogIndex := n.nextIndex[peer.id] - 1
 				if prevLogIndex < n.logBase {
+					reply := peer.InstallSnapshot(InstallSnapshotArgs{
+						Term:              n.currentTerm,
+						LastIncludedIndex: n.logBase,
+						LastIncludedTerm:  n.log[0].Term,
+						Snapshot:          n.snapshot,
+					})
+					if reply.Term > n.currentTerm {
+						n.currentTerm = reply.Term
+						n.voteFor = -1
+						n.role = Follower
+						n.persist()
+						break
+					}
+					if reply.Success {
+						n.matchIndex[peer.id] = n.logBase
+						n.nextIndex[peer.id] = n.logBase + 1
+					}
 					continue
 				}
 				entries := n.log[n.logOffset(prevLogIndex+1):]
@@ -341,11 +358,11 @@ func (n *Node) EncodeState() ([]byte, error) {
 }
 
 func (n *Node) Snapshot(index int) bool {
-	if n.logBase < index && index < n.lastApplied {
+	if n.logBase < index && index <= n.lastApplied {
 		actualIndex := n.logOffset(index)
 		n.logBase = index
 		newEntries := []LogEntry{{Term: n.log[actualIndex].Term}}
-		n.log = append(newEntries, slices.Clone(n.log[index+1:])...)
+		n.log = append(newEntries, slices.Clone(n.log[actualIndex+1:])...)
 		n.snapshot = slices.Clone(n.applied[:index])
 		n.persist()
 		return true
@@ -382,7 +399,8 @@ func RestoreNode(id int, data []byte) (*Node, error) {
 		len(state.Snapshot) != state.LogBase ||
 		len(state.Log) < 1 ||
 		((state.LogBase == 0 && state.Log[0] != (LogEntry{})) ||
-			(state.LogBase != 0 && state.CurrentTerm != state.Log[0].Term)) {
+			(state.LogBase != 0 && state.Log[0].Term == 0)) ||
+		state.Log[0].Command != "" {
 		return nil, errors.New("invalid state record")
 	}
 	node := NewNode(id)
@@ -392,6 +410,7 @@ func RestoreNode(id int, data []byte) (*Node, error) {
 	node.logBase = state.LogBase
 	node.commitIndex = state.LogBase
 	node.applied = state.Snapshot
+	node.snapshot = slices.Clone(node.applied)
 	node.lastApplied = state.LogBase
 	return node, nil
 }
@@ -406,4 +425,53 @@ func (p *Persister) Save(data []byte) {
 
 func (p *Persister) Read() []byte {
 	return slices.Clone(p.data)
+}
+
+type InstallSnapshotArgs struct {
+	Term              int
+	LastIncludedIndex int
+	LastIncludedTerm  int
+	Snapshot          []string
+}
+
+type InstallSnapshotReply struct {
+	Term    int
+	Success bool
+}
+
+func (n *Node) InstallSnapshot(args InstallSnapshotArgs) InstallSnapshotReply {
+	if args.Term < n.currentTerm {
+		return InstallSnapshotReply{Term: n.currentTerm, Success: false}
+	}
+	n.role = Follower
+	n.electionRemaining = randomElectionTimeout()
+	if args.Term > n.currentTerm {
+		n.currentTerm = args.Term
+		n.voteFor = -1
+	}
+	n.persist()
+
+	if args.LastIncludedTerm <= 0 ||
+		len(args.Snapshot) == 0 ||
+		len(args.Snapshot) != args.LastIncludedIndex {
+		return InstallSnapshotReply{Term: n.currentTerm, Success: false}
+	}
+
+	if args.LastIncludedIndex <= n.commitIndex {
+		return InstallSnapshotReply{Term: n.currentTerm, Success: true}
+	}
+
+	actualIndex := args.LastIncludedIndex - n.logBase
+	if actualIndex+1 >= len(n.log) || n.log[actualIndex].Term != args.LastIncludedTerm {
+		n.log = []LogEntry{{Term: args.LastIncludedTerm}}
+	} else {
+		n.log = append([]LogEntry{{Term: args.LastIncludedTerm}}, slices.Clone(n.log[actualIndex+1:])...)
+	}
+	n.snapshot = slices.Clone(args.Snapshot)
+	n.logBase = args.LastIncludedIndex
+	n.commitIndex = args.LastIncludedIndex
+	n.lastApplied = args.LastIncludedIndex
+	n.applied = slices.Clone(args.Snapshot)
+	n.persist()
+	return InstallSnapshotReply{Term: n.currentTerm, Success: true}
 }
