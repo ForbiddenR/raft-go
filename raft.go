@@ -33,7 +33,7 @@ type Node struct {
 	applied     []string
 	snapshot    []string
 
-	p *Persister
+	p RaftStore
 
 	isolated bool
 	logBase  int
@@ -52,16 +52,25 @@ func NewNode(id int) *Node {
 	}
 }
 
-func NewNodeWithPersister(id int, p *Persister) (*Node, error) {
+func NewNodeWithPersister(id int, p RaftStore) (*Node, error) {
 	var node *Node
 	var err error
-	if p == nil || len(p.Read()) == 0 {
-		node = NewNode(id)
-	} else {
-		node, err = RestoreNode(id, p.Read())
-		if err != nil {
-			return nil, err
-		}
+	if p == nil {
+		return NewNode(id), nil
+	}
+
+	record, err := p.Read()
+	if err != nil {
+		return nil, err
+	}
+	if len(record) == 0 {
+		node := NewNode(id)
+		node.p = p
+		return node, nil
+	}
+	node, err = RestoreNode(id, record)
+	if err != nil {
+		return nil, err
 	}
 	node.p = p
 	return node, nil
@@ -419,12 +428,13 @@ type Persister struct {
 	data []byte
 }
 
-func (p *Persister) Save(data []byte) {
+func (p *Persister) Save(data []byte) error {
 	p.data = slices.Clone(data)
+	return nil
 }
 
-func (p *Persister) Read() []byte {
-	return slices.Clone(p.data)
+func (p *Persister) Read() ([]byte, error) {
+	return slices.Clone(p.data), nil
 }
 
 type InstallSnapshotArgs struct {
@@ -474,4 +484,9 @@ func (n *Node) InstallSnapshot(args InstallSnapshotArgs) InstallSnapshotReply {
 	n.applied = slices.Clone(args.Snapshot)
 	n.persist()
 	return InstallSnapshotReply{Term: n.currentTerm, Success: true}
+}
+
+type RaftStore interface {
+	Read() ([]byte, error)
+	Save([]byte) error
 }

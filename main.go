@@ -24,7 +24,10 @@ func main() {
 	id.Sequence++
 	result, err = CallKV(replicas, KVCommand{Kind: "get", Key: "color", ID: id}, 12)
 	if err != nil {
-		panic(err)
+		panic(fmt.Errorf("failed to commit request: found: %t, %s", result.Found, err))
+	}
+	if !result.Found {
+		panic("color key was not found")
 	}
 	fmt.Printf("result: %+v\n", result)
 	n0.isolated = true
@@ -36,7 +39,10 @@ func main() {
 	id.Sequence++
 	result, err = CallKV(replicas, KVCommand{Kind: "get", Key: "color", ID: id}, 12)
 	if err != nil {
-		panic(err)
+		panic(fmt.Errorf("failed to commit request: found: %t, %s", result.Found, err))
+	}
+	if !result.Found {
+		panic("color key was not found")
 	}
 	fmt.Printf("result: %+v\n", result)
 }
