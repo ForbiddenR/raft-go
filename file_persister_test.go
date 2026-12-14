@@ -240,3 +240,58 @@ func TestLaggingKVFollowerRestoresStateSnapshot(t *testing.T) {
 		t.Fatal("follower is missing the result for the third put")
 	}
 }
+
+func TestKVRetryAfterSnapshotRestoreAndFailover(t *testing.T) {
+	oldLeader, voter := NewNode(0), NewNode(2)
+	path := filepath.Join(t.TempDir(), "follower-state")
+	follower, err := NewNodeWithPersister(1, NewFilePersister(path))
+	if err != nil {
+		t.Fatalf("create follower: %v", err)
+	}
+	peers := []*Node{oldLeader, follower, voter}
+	oldLeader.StartElection(peers)
+	replicas := []*KVReplica{
+		NewKVReplica(oldLeader),
+		NewKVReplica(follower),
+		NewKVReplica(voter),
+	}
+	replicas[1].snapshotEvery = 2
+
+	firstPut := KVCommand{ID: KVRequestID{ClientID: 1, Sequence: 1}, Kind: "put", Key: "color", Value: "blue"}
+	firstGet := KVCommand{ID: KVRequestID{ClientID: 1, Sequence: 2}, Kind: "get", Key: "color"}
+	secondPut := KVCommand{ID: KVRequestID{ClientID: 1, Sequence: 3}, Kind: "put", Key: "color", Value: "green"}
+	for _, cmd := range []KVCommand{firstPut, firstGet, secondPut} {
+		if _, err := CallKV(replicas, cmd, 1); err != nil {
+			t.Fatalf("call %+v: %v", cmd, err)
+		}
+	}
+	if follower.logBase != 2 || follower.lastLogIndex() != 3 {
+		t.Fatalf("before restart: snapshot index=%d last log index=%d, want 2 and 3",
+			follower.logBase, follower.lastLogIndex())
+	}
+
+	oldLeader.isolated = true
+	restarted, err := NewNodeWithPersister(1, NewFilePersister(path))
+	if err != nil {
+		t.Fatalf("restart follower: %v", err)
+	}
+	peers[1] = restarted
+	restarted.StartElection(peers)
+	if restarted.role != Leader {
+		t.Fatalf("restarted node role=%v, want Leader", restarted.role)
+	}
+
+	restored := NewKVReplica(restarted)
+	replicas = []*KVReplica{restored, replicas[0], replicas[2]}
+	if got, err := CallKV(replicas, firstGet, 1); err != nil || !got.Found || got.Value != "blue" {
+		t.Fatalf("retry after failover: result=%+v err=%v, want blue", got, err)
+	}
+	if got, ready := restored.Result(firstGet.ID); !ready || !got.Found || got.Value != "blue" {
+		t.Fatalf("new leader's cached read: result=%+v ready=%v, want blue", got, ready)
+	}
+
+	newGet := KVCommand{ID: KVRequestID{ClientID: 1, Sequence: 4}, Kind: "get", Key: "color"}
+	if got, err := CallKV(replicas, newGet, 1); err != nil || !got.Found || got.Value != "green" {
+		t.Fatalf("new read after failover: result=%+v err=%v, want green", got, err)
+	}
+}
