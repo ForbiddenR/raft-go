@@ -185,6 +185,8 @@ func CallKV(replicas []*KVReplica, cmd KVCommand, maxAttempts int) (KVResult, er
 	for i, r := range replicas {
 		nodes[i] = r.node
 	}
+	var kvResult KVResult
+	var found bool
 	for attempt := range maxAttempts {
 		rep := replicas[attempt%len(replicas)]
 		node := nodes[attempt%len(nodes)]
@@ -204,9 +206,15 @@ func CallKV(replicas []*KVReplica, cmd KVCommand, maxAttempts int) (KVResult, er
 			if err := re.ApplyCommitted(); err != nil {
 				return KVResult{}, err
 			}
-			if result, ok := re.Result(cmd.ID); ok {
-				return result, nil
+			if found {
+				continue
 			}
+			if result, ok := re.Result(cmd.ID); ok {
+				kvResult, found = result, ok
+			}
+		}
+		if found {
+			return kvResult, nil
 		}
 	}
 	return KVResult{}, ErrKVTimeout

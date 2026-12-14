@@ -358,3 +358,31 @@ func TestKVAutomaticallySnapshotsAtThreshold(t *testing.T) {
 		}
 	}
 }
+
+func TestCallKVAppliesCommittedEntriesOnAllReplicas(t *testing.T) {
+	peers := []*Node{NewNode(0), NewNode(1), NewNode(2)}
+	replicas := make([]*KVReplica, len(peers))
+	for i, peer := range peers {
+		replicas[i] = NewKVReplica(peer)
+		replicas[i].snapshotEvery = 2
+	}
+	peers[0].StartElection(peers)
+
+	for i, value := range []string{"blue", "green", "red"} {
+		cmd := KVCommand{
+			ID:    KVRequestID{ClientID: 1, Sequence: i + 1},
+			Kind:  "put",
+			Key:   "color",
+			Value: value,
+		}
+		if _, err := CallKV(replicas, cmd, 1); err != nil {
+			t.Fatalf("put %q: %v", value, err)
+		}
+	}
+
+	for _, peer := range peers {
+		if peer.logBase != 2 {
+			t.Errorf("node %d: snapshot index=%d, want 2", peer.id, peer.logBase)
+		}
+	}
+}
