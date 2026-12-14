@@ -332,3 +332,29 @@ func TestKVRestoreSnapshotAppliesRemainingCommands(t *testing.T) {
 		t.Fatal("restoring an older snapshot should return an error")
 	}
 }
+
+func TestKVAutomaticallySnapshotsAtThreshold(t *testing.T) {
+	node := NewNode(0)
+	node.StartElection([]*Node{node})
+	replica := NewKVReplica(node)
+	replica.snapshotEvery = 2
+	replicas := []*KVReplica{replica}
+
+	wantBases := []int{0, 2, 2, 4}
+	for i, value := range []string{"blue", "green", "red", "yellow"} {
+		cmd := KVCommand{
+			ID:   KVRequestID{ClientID: 1, Sequence: i + 1},
+			Kind: "put", Key: "color", Value: value,
+		}
+		if _, err := CallKV(replicas, cmd, 1); err != nil {
+			t.Fatalf("write %d: %v", i+1, err)
+		}
+		if node.logBase != wantBases[i] {
+			t.Fatalf("after write %d: logBase=%d, want %d",
+				i+1, node.logBase, wantBases[i])
+		}
+		if got := replica.state.kv["color"]; got != value {
+			t.Fatalf("after write %d: color=%q, want %q", i+1, got, value)
+		}
+	}
+}

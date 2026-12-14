@@ -45,10 +45,11 @@ type KVResult struct {
 }
 
 type KVReplica struct {
-	node         *Node
-	state        *KVState
-	results      map[KVRequestID]KVResult
-	appliedCount int
+	node          *Node
+	state         *KVState
+	results       map[KVRequestID]KVResult
+	appliedCount  int
+	snapshotEvery int
 }
 
 func NewKVReplica(node *Node) *KVReplica {
@@ -94,6 +95,11 @@ func (p *KVReplica) ApplyCommitted() error {
 		}
 		if c.ID != (KVRequestID{}) {
 			p.results[c.ID] = result
+		}
+	}
+	if p.snapshotEvery > 0 && p.appliedCount-p.node.logBase >= p.snapshotEvery {
+		if ok := p.Snapshot(); !ok {
+			return errors.New("failed to sync the snapshot")
 		}
 	}
 	return nil

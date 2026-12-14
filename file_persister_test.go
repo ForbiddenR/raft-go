@@ -177,43 +177,66 @@ func TestLaggingKVFollowerRestoresStateSnapshot(t *testing.T) {
 	leader.StartElection(peers)
 	follower.isolated = true
 
-	replica := NewKVReplica(leader)
-	id := KVRequestID{ClientID: 1, Sequence: 1}
-	cmd := KVCommand{ID: id, Kind: "put", Key: "color", Value: "green"}
-	if _, accepted, err := replica.Propose(cmd); err != nil || !accepted {
-		t.Fatalf("propose: accepted=%v err=%v", accepted, err)
+	replicas := []*KVReplica{
+		NewKVReplica(leader),
+		NewKVReplica(voter),
+		NewKVReplica(follower),
 	}
-	leader.Tick(0, peers)
-	if err := replica.ApplyCommitted(); err != nil {
-		t.Fatalf("apply on leader: %v", err)
+	replicas[0].snapshotEvery = 2
+	firstPut := KVCommand{ID: KVRequestID{ClientID: 1, Sequence: 1}, Kind: "put", Key: "color", Value: "blue"}
+	secondPut := KVCommand{ID: KVRequestID{ClientID: 1, Sequence: 2}, Kind: "put", Key: "color", Value: "green"}
+	thirdPut := KVCommand{ID: KVRequestID{ClientID: 1, Sequence: 3}, Kind: "put", Key: "color", Value: "red"}
+	for _, cmd := range []KVCommand{firstPut, secondPut} {
+		if _, err := CallKV(replicas, cmd, 1); err != nil {
+			t.Fatalf("put %q: %v", cmd.Value, err)
+		}
 	}
-	if !replica.Snapshot() {
-		t.Fatal("leader could not take a snapshot")
+	if leader.logBase != 2 || len(leader.snapshotData) == 0 {
+		t.Fatalf("leader boundary=%d snapshot bytes=%d, want boundary 2 and KV data",
+			leader.logBase, len(leader.snapshotData))
+	}
+	if _, err := CallKV(replicas, thirdPut, 1); err != nil {
+		t.Fatalf("put %q: %v", thirdPut.Value, err)
+	}
+	if leader.logBase != 2 || leader.commitIndex != 3 {
+		t.Fatalf("leader boundary=%d commit=%d, want boundary 2 and commit 3",
+			leader.logBase, leader.commitIndex)
 	}
 
 	follower.isolated = false
 	leader.Tick(100*time.Millisecond, peers)
-	if follower.logBase != 1 || len(follower.snapshotData) == 0 {
-		t.Fatalf("follower boundary=%d snapshot bytes=%d, want boundary 1 and KV data",
-			follower.logBase, len(follower.snapshotData))
+	if follower.logBase != 2 || follower.lastLogIndex() != 2 || len(follower.snapshotData) == 0 {
+		t.Fatalf("follower boundary=%d last index=%d snapshot bytes=%d, want both indexes at 2 and KV data",
+			follower.logBase, follower.lastLogIndex(), len(follower.snapshotData))
 	}
 
 	restarted, err := NewNodeWithPersister(2, NewFilePersister(path))
 	if err != nil {
 		t.Fatalf("restart follower: %v", err)
 	}
-	if len(restarted.applied) > 0 {
-		restarted.applied[0] = "invalid command JSON"
-	}
-
-	restored := NewKVReplica(restarted)
+	peers[2] = restarted
+	replicas[2] = NewKVReplica(restarted)
+	restored := replicas[2]
 	if err := restored.ApplyCommitted(); err != nil {
 		t.Fatalf("restore follower KV state: %v", err)
 	}
-	if got := restored.state.kv["color"]; got != "green" {
-		t.Fatalf("restored color=%q, want green", got)
+	if got := restored.state.kv["color"]; restored.appliedCount != 2 || got != "green" {
+		t.Fatalf("after restart: applied=%d color=%q, want 2 and green", restored.appliedCount, got)
 	}
-	if _, ready := restored.Result(id); !ready {
-		t.Fatal("restored snapshot lost the put result")
+	for _, cmd := range []KVCommand{firstPut, secondPut} {
+		if _, ready := restored.Result(cmd.ID); !ready {
+			t.Fatalf("restored snapshot lost the result for put %q", cmd.Value)
+		}
+	}
+
+	leader.Tick(100*time.Millisecond, peers)
+	if err := restored.ApplyCommitted(); err != nil {
+		t.Fatalf("apply follower log after restart: %v", err)
+	}
+	if got := restored.state.kv["color"]; restored.appliedCount != 3 || got != "red" {
+		t.Fatalf("after catch-up: applied=%d color=%q, want 3 and red", restored.appliedCount, got)
+	}
+	if _, ready := restored.Result(thirdPut.ID); !ready {
+		t.Fatal("follower is missing the result for the third put")
 	}
 }
