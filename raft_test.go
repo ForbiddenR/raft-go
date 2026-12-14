@@ -1203,3 +1203,35 @@ func TestInstallSnapshotReconcilesLogSuffix(t *testing.T) {
 		})
 	}
 }
+
+func TestKVApplyCommittedWithAppliedBase(t *testing.T) {
+    node := NewNode(0)
+    node.appliedBase = 3
+    node.lastApplied = 6
+    node.commitIndex = 6
+    node.applied = []string{
+        `{"Kind":"put","Key":"color","Value":"blue"}`,
+        `{"Kind":"put","Key":"color","Value":"green"}`,
+        `{"Kind":"put","Key":"shape","Value":"circle"}`,
+    }
+
+    replica := NewKVReplica(node)
+    replica.appliedCount = 4
+    replica.state.kv["color"] = "blue"
+
+    if err := replica.ApplyCommitted(); err != nil {
+        t.Fatalf("apply committed commands: %v", err)
+    }
+
+    if replica.appliedCount != 6 {
+        t.Fatalf("appliedCount=%d, want 6", replica.appliedCount)
+    }
+
+    if got := replica.state.kv["color"]; got != "green" {
+        t.Fatalf("color=%q, want green", got)
+    }
+
+    if got := replica.state.kv["shape"]; got != "circle" {
+        t.Fatalf("shape=%q, want circle", got)
+    }
+}

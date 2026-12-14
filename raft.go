@@ -36,9 +36,10 @@ type Node struct {
 
 	p RaftStore
 
-	isolated bool
-	logBase  int
-	log      []LogEntry
+	isolated    bool
+	logBase     int
+	appliedBase int
+	log         []LogEntry
 }
 
 func NewNode(id int) *Node {
@@ -370,7 +371,24 @@ func (n *Node) EncodeState() ([]byte, error) {
 	})
 }
 
+func validateSnapshot(index int, commands []string, data []byte) bool {
+	if index < 0 {
+		return false
+	}
+	if index == 0  {
+		return len(commands) == 0 && len(data) == 0
+	}
+	if (len(data) > 0 && (len(commands) != 0 && len(commands) != index)) ||
+		(len(data) == 0 && len(commands) != index) {
+		return false
+	}
+	return true
+}
+
 func (n *Node) Snapshot(index int) bool {
+	if n.appliedBase > 0 {
+		return false
+	}
 	return n.compact(index, nil)
 }
 
@@ -380,8 +398,16 @@ func (n *Node) compact(index int, data []byte) bool {
 		n.logBase = index
 		newEntries := []LogEntry{{Term: n.log[actualIndex].Term}}
 		n.log = append(newEntries, slices.Clone(n.log[actualIndex+1:])...)
-		n.snapshot = slices.Clone(n.applied[:index])
-		n.snapshotData = slices.Clone(data)
+		if len(data) > 0 {
+			actualAppliedIndex := index - n.appliedBase
+			n.applied = slices.Clone(n.applied[actualAppliedIndex:])
+			n.snapshot = nil
+			n.snapshotData = slices.Clone(data)
+			n.appliedBase = index
+		} else {
+			n.snapshot = slices.Clone(n.applied[:index])
+			n.snapshotData = nil
+		}
 		n.persist()
 		return true
 	}
@@ -416,8 +442,7 @@ func RestoreNode(id int, data []byte) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	if state.LogBase < 0 ||
-		len(state.Snapshot) != state.LogBase ||
+	if !validateSnapshot(state.LogBase, state.Snapshot, state.SnapshotData) ||
 		len(state.Log) < 1 ||
 		((state.LogBase == 0 && state.Log[0] != (LogEntry{})) ||
 			(state.LogBase != 0 && state.Log[0].Term == 0)) ||
@@ -430,10 +455,18 @@ func RestoreNode(id int, data []byte) (*Node, error) {
 	node.log = state.Log
 	node.logBase = state.LogBase
 	node.commitIndex = state.LogBase
-	node.applied = state.Snapshot
-	node.snapshot = slices.Clone(node.applied)
-	node.snapshotData = state.SnapshotData
 	node.lastApplied = state.LogBase
+	if len(state.SnapshotData) > 0 {
+		node.appliedBase = state.LogBase
+		node.applied = []string{}
+		node.snapshot = nil
+		node.snapshotData = state.SnapshotData
+	} else {
+		node.appliedBase = 0
+		node.applied = state.Snapshot
+		node.snapshot = slices.Clone(state.Snapshot)
+		node.snapshotData = nil
+	}
 	return node, nil
 }
 
@@ -476,8 +509,8 @@ func (n *Node) InstallSnapshot(args InstallSnapshotArgs) InstallSnapshotReply {
 	n.persist()
 
 	if args.LastIncludedTerm <= 0 ||
-		len(args.Snapshot) == 0 ||
-		len(args.Snapshot) != args.LastIncludedIndex {
+		args.LastIncludedIndex <= 0 ||
+		!validateSnapshot(args.LastIncludedIndex, args.Snapshot, args.SnapshotData) {
 		return InstallSnapshotReply{Term: n.currentTerm, Success: false}
 	}
 
@@ -495,11 +528,24 @@ func (n *Node) InstallSnapshot(args InstallSnapshotArgs) InstallSnapshotReply {
 	n.logBase = args.LastIncludedIndex
 	n.commitIndex = args.LastIncludedIndex
 	n.lastApplied = args.LastIncludedIndex
-	n.applied = slices.Clone(args.Snapshot)
-	n.snapshotData = slices.Clone(args.SnapshotData)
+	if len(args.SnapshotData) > 0 {
+		n.appliedBase = n.logBase
+		n.applied = []string{}
+		n.snapshot = nil
+		n.snapshotData = slices.Clone(args.SnapshotData)
+	} else {
+		n.appliedBase = 0
+		n.applied = slices.Clone(args.Snapshot)
+		n.snapshotData = nil
+	}
 	n.persist()
 	return InstallSnapshotReply{Term: n.currentTerm, Success: true}
 }
+
+// TODO: implement it later
+// func (n *Node) restoreSnapshotState(index int, commands []string, data []byte) {
+
+// }
 
 type RaftStore interface {
 	Read() ([]byte, error)

@@ -79,9 +79,9 @@ func (p *KVReplica) ApplyCommitted() error {
 			return err
 		}
 	}
-	for ; p.appliedCount < len(p.node.applied); p.appliedCount++ {
+	for ; p.appliedCount < len(p.node.applied)+p.node.appliedBase; p.appliedCount++ {
 		var c KVCommand
-		err := json.Unmarshal([]byte(p.node.applied[p.appliedCount]), &c, json.RejectUnknownMembers(true))
+		err := json.Unmarshal([]byte(p.node.applied[p.appliedCount-p.node.appliedBase]), &c, json.RejectUnknownMembers(true))
 		if err != nil {
 			return err
 		}
